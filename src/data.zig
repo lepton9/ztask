@@ -87,15 +87,68 @@ pub const JobRunMetadata = struct {
     start_time_ms: ?i64 = null,
     end_time_ms: ?i64 = null,
     status: JobRunStatus = .pending,
+    /// Artifacts collected for the job, when any were declared.
+    artifacts: ?[]ArtifactRecord = null,
 
     pub fn init(gpa: std.mem.Allocator, meta: JobRunMetadata) !JobRunMetadata {
         var self = meta;
         self.job_name = try gpa.dupe(u8, meta.job_name);
+        errdefer gpa.free(self.job_name);
+        if (meta.artifacts) |records| {
+            self.artifacts = try ArtifactRecord.dupeSlice(gpa, records);
+        }
         return self;
     }
 
     pub fn deinit(self: *JobRunMetadata, gpa: std.mem.Allocator) void {
         gpa.free(self.job_name);
+        if (self.artifacts) |records| ArtifactRecord.freeSlice(gpa, records);
+    }
+};
+
+/// One collected artifact of a job run.
+pub const ArtifactRecord = struct {
+    /// Store name of the artifact.
+    name: []const u8,
+    /// Number of files the artifact collected.
+    files: usize,
+    /// Total file bytes the artifact collected.
+    bytes: u64,
+
+    pub fn dupe(self: ArtifactRecord, gpa: std.mem.Allocator) !ArtifactRecord {
+        return .{
+            .name = try gpa.dupe(u8, self.name),
+            .files = self.files,
+            .bytes = self.bytes,
+        };
+    }
+
+    pub fn deinit(self: ArtifactRecord, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+    }
+
+    /// Allocate a copy of a record slice.
+    pub fn dupeSlice(
+        gpa: std.mem.Allocator,
+        records: []const ArtifactRecord,
+    ) ![]ArtifactRecord {
+        const copied = try gpa.alloc(ArtifactRecord, records.len);
+        var owned: usize = 0;
+        errdefer {
+            for (copied[0..owned]) |record| record.deinit(gpa);
+            gpa.free(copied);
+        }
+        for (records, 0..) |record, i| {
+            copied[i] = try record.dupe(gpa);
+            owned = i + 1;
+        }
+        return copied;
+    }
+
+    /// Free a slice of records.
+    pub fn freeSlice(gpa: std.mem.Allocator, records: []ArtifactRecord) void {
+        for (records) |record| record.deinit(gpa);
+        if (records.len > 0) gpa.free(records);
     }
 };
 
@@ -1608,11 +1661,12 @@ fn parseMetaFile(
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
     var reader = file.reader(io, &.{});
-    var buffer: [1024]u8 = undefined;
-    const read = try reader.interface.readSliceShort(&buffer);
+    // TODO: add max file size
+    const bytes = try reader.interface.allocRemaining(gpa, .unlimited);
+    defer gpa.free(bytes);
     // Ignore unknown fields so metadata files written by older or newer
     // versions still parse.
-    const json = std.json.parseFromSlice(T, gpa, buffer[0..read], .{
+    const json = std.json.parseFromSlice(T, gpa, bytes, .{
         .ignore_unknown_fields = true,
     }) catch
         return error.InvalidMetaDataFile;

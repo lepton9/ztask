@@ -177,6 +177,23 @@ pub const Task = struct {
                 }
 
                 if (job.sync) |s| try appendYamlSyncBlock(writer, 2, s);
+                if (job.artifacts.len > 0) {
+                    try appendYamlKey(writer, 2, "artifacts");
+                    for (job.artifacts) |artifact| {
+                        try writer.splatByteAll(' ', yaml_indent_spaces * 3);
+                        try writer.writeAll("- name: ");
+                        try appendYamlQuotedLine(writer, artifact.name);
+                        try writer.splatByteAll(' ', yaml_indent_spaces * 4);
+                        try writer.writeAll("path: ");
+                        try appendYamlQuotedLine(writer, artifact.path);
+                        if (artifact.when != .success) {
+                            try writer.splatByteAll(' ', yaml_indent_spaces * 4);
+                            try writer.writeAll("when: ");
+                            try writer.writeAll(@tagName(artifact.when));
+                            try writer.writeByte('\n');
+                        }
+                    }
+                }
 
                 if (job.deps) |deps| {
                     try writer.writeAll("    deps: [");
@@ -390,6 +407,56 @@ fn countKind(triggers: []const Trigger, kind: Trigger.Kind) usize {
     return count;
 }
 
+/// When a declared artifact is collected.
+pub const ArtifactWhen = enum(u8) {
+    /// Collect only when the job succeeded. (Default)
+    success = 0,
+    /// Collect on every terminal result, including failures.
+    always = 1,
+    /// Collect only when the job failed.
+    on_failure = 2,
+};
+
+/// A declared, named output of a job.
+pub const ArtifactSpec = struct {
+    /// Store name of the artifact.
+    name: []const u8,
+    /// Glob (`/`-separated) selecting the artifact files.
+    path: []const u8,
+    /// Collection policy of the artifact.
+    when: ArtifactWhen = .success,
+
+    /// Allocate a copy of the spec.
+    pub fn dupe(self: ArtifactSpec, gpa: std.mem.Allocator) !ArtifactSpec {
+        const name = try gpa.dupe(u8, self.name);
+        errdefer gpa.free(name);
+        const path = try gpa.dupe(u8, self.path);
+        errdefer gpa.free(path);
+        return .{ .name = name, .path = path, .when = self.when };
+    }
+
+    pub fn deinit(self: ArtifactSpec, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.path);
+    }
+
+    /// Whether an artifact of a job with the terminal `success` result
+    /// is collected.
+    pub fn isSelected(self: ArtifactSpec, success: bool) bool {
+        return switch (self.when) {
+            .always => true,
+            .success => success,
+            .on_failure => !success,
+        };
+    }
+};
+
+/// Deinitialize a slice of artifact specs.
+pub fn freeArtifactSpecs(gpa: std.mem.Allocator, specs: []const ArtifactSpec) void {
+    for (specs) |spec| spec.deinit(gpa);
+    if (specs.len > 0) gpa.free(specs);
+}
+
 /// Workspace sync mode of remote jobs.
 pub const SyncMode = enum(u8) {
     /// No transfer (dispatch only).
@@ -495,11 +562,14 @@ pub const Job = struct {
     run_on: RunLocation = .local,
     /// Job-level sync spec. Overrides the task-level `sync`.
     sync: ?SyncSpec = null,
+    /// Declared outputs of the job, collected after the job finishes.
+    artifacts: []ArtifactSpec = &.{},
 
     pub fn deinit(self: Job, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         self.run_on.deinit(gpa);
         if (self.sync) |s| s.deinit(gpa);
+        freeArtifactSpecs(gpa, self.artifacts);
         if (self.deps) |deps| {
             for (deps) |dep| gpa.free(dep);
             gpa.free(deps);
@@ -827,6 +897,51 @@ test "task_to_yaml_exit_code" {
         \\          run: "grep -q match file.txt"
         \\          exit_code: 1
         \\    run_on: local
+        \\
+    ;
+
+    const text = try t.toYaml(gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "task_to_yaml_artifacts" {
+    const gpa = std.testing.allocator;
+    var t = try Task.init(gpa, "artifact-task");
+    defer t.deinit(gpa);
+
+    var steps = try gpa.alloc(Step, 1);
+    steps[0] = .{ .command = .{ .value = try gpa.dupe(u8, "zig build") } };
+    const artifacts = try gpa.alloc(ArtifactSpec, 2);
+    artifacts[0] = .{
+        .name = try gpa.dupe(u8, "out"),
+        .path = try gpa.dupe(u8, "zig-out/bin"),
+    };
+    artifacts[1] = .{
+        .name = try gpa.dupe(u8, "logs"),
+        .path = try gpa.dupe(u8, "build/logs/*.log"),
+        .when = .always,
+    };
+    try t.addJob(gpa, .{
+        .name = try gpa.dupe(u8, "job1"),
+        .steps = steps,
+        .artifacts = artifacts,
+    });
+
+    const expected =
+        \\name: "artifact-task"
+        \\
+        \\jobs:
+        \\  job1:
+        \\    steps:
+        \\      - command: "zig build"
+        \\    run_on: local
+        \\    artifacts:
+        \\      - name: "out"
+        \\        path: "zig-out/bin"
+        \\      - name: "logs"
+        \\        path: "build/logs/*.log"
+        \\        when: always
         \\
     ;
 
