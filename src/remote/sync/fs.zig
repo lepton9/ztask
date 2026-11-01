@@ -3,6 +3,7 @@
 const std = @import("std");
 const protocol = @import("../protocol.zig");
 const workspace = @import("../workspace.zig");
+const paths = @import("../../paths.zig");
 const Lifetime = workspace.Lifetime;
 
 const log = std.log.scoped(.sync);
@@ -158,7 +159,7 @@ pub const Directory = struct {
 
     /// Clear local entries that would block creating a file at `rel_path`.
     pub fn reconcileWritePath(self: *const Directory, rel_path: []const u8) !void {
-        try workspace.validateRelPath(rel_path);
+        try paths.validateRelPath(rel_path);
         var prefix: usize = 0;
         while (std.mem.indexOfScalarPos(u8, rel_path, prefix, '/')) |i| : (prefix = i + 1) {
             try self.removeConflictingEntry(rel_path[0..i], .directory);
@@ -172,7 +173,7 @@ pub const Directory = struct {
         rel_path: []const u8,
         want: std.Io.File.Kind,
     ) !void {
-        const full = try workspace.nativeRelPath(self.gpa, self.root, rel_path);
+        const full = try paths.nativeRelPath(self.gpa, self.root, rel_path);
         defer self.gpa.free(full);
         const stat = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -191,9 +192,9 @@ pub const Directory = struct {
 
     /// Validate `rel_path` and return its native absolute path. Owned.
     fn resolve(self: *const Directory, rel_path: []const u8) ![]u8 {
-        try workspace.validateRelPath(rel_path);
+        try paths.validateRelPath(rel_path);
         try workspace.ensureNoSymlinkEscapeReal(self.io, self.gpa, self.root, rel_path);
-        return workspace.nativeRelPath(self.gpa, self.root, rel_path);
+        return paths.nativeRelPath(self.gpa, self.root, rel_path);
     }
 
     fn makeFile(
@@ -461,7 +462,7 @@ test "directory_read_write_roundtrip" {
     }
 
     if (comptime std.Io.File.Permissions.has_executable_bit) {
-        const path = try workspace.nativeRelPath(gpa, root, "a/b.txt");
+        const path = try paths.nativeRelPath(gpa, root, "a/b.txt");
         defer gpa.free(path);
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
         try expect(@intFromEnum(stat.permissions) & 0o777 == 0o755);
@@ -474,7 +475,7 @@ test "directory_read_write_roundtrip" {
         try file.writeAt(0, "hi");
         try file.finish(0o644);
     }
-    const path = try workspace.nativeRelPath(gpa, root, "a/b.txt");
+    const path = try paths.nativeRelPath(gpa, root, "a/b.txt");
     defer gpa.free(path);
     const rewritten = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(rewritten);

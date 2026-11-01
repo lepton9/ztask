@@ -1,6 +1,7 @@
 const std = @import("std");
 const task = @import("types/task.zig");
 const date = @import("types/date.zig");
+const paths = @import("paths.zig");
 const yaml = @import("yaml");
 
 const Task = task.Task;
@@ -39,6 +40,10 @@ pub const ParseError = error{
     InvalidSyncMode,
     InvalidSyncDirection,
     InvalidSyncExclude,
+    InvalidArtifactName,
+    InvalidArtifactPath,
+    InvalidArtifactWhen,
+    DuplicateArtifactName,
 };
 
 const VALID_TASK_FIELDS = makeVoidSet(
@@ -51,13 +56,16 @@ const VALID_WATCH_FIELDS = makeVoidSet(
     &[_][]const u8{ "path", "recursive" },
 );
 const VALID_JOB_FIELDS = makeVoidSet(
-    &[_][]const u8{ "steps", "deps", "run_on", "sync" },
+    &[_][]const u8{ "steps", "deps", "run_on", "sync", "artifacts" },
 );
 const VALID_RUN_LOC_FIELDS = makeVoidSet(
     &[_][]const u8{ "type", "name", "addr" },
 );
 const VALID_SYNC_FIELDS = makeVoidSet(
     &[_][]const u8{ "root", "mode", "direction", "exclude" },
+);
+const VALID_ARTIFACT_FIELDS = makeVoidSet(
+    &[_][]const u8{ "name", "path", "when" },
 );
 const VALID_STEP_FIELDS = makeVoidSet(
     &[_][]const u8{ "run", "exit_code" },
@@ -671,6 +679,123 @@ fn parseSyncSpec(
     return .{ .root = root, .mode = mode, .direction = direction, .exclude = exclude };
 }
 
+/// Validate an artifact store name.
+pub fn validateArtifactName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |char| switch (char) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.' => {},
+        else => return false,
+    };
+    return true;
+}
+
+fn validateArtifactPath(path: []const u8) bool {
+    paths.validateRelPath(path) catch return false;
+    return true;
+}
+
+/// Parse an `artifacts` declaration block of a job.
+fn parseArtifacts(
+    cx: ParseCtx,
+    value: yaml.Yaml.Value,
+) (ParseError || error{OutOfMemory})![]task.ArtifactSpec {
+    const items = try requireList(cx, value);
+    var specs: std.ArrayList(task.ArtifactSpec) = try .initCapacity(cx.gpa, items.len);
+    var seen_specs: std.StringHashMapUnmanaged(void) = .empty;
+    try seen_specs.ensureTotalCapacity(cx.gpa, @intCast(items.len));
+    defer seen_specs.deinit(cx.gpa);
+    errdefer {
+        for (specs.items) |s| s.deinit(cx.gpa);
+        specs.deinit(cx.gpa);
+    }
+
+    for (items) |item| {
+        const map = item.asMap() orelse return cx.fail(
+            ParseError.InvalidFieldType,
+            null,
+            "Each artifact must be a map with 'name' and 'path'",
+        );
+        try rejectUnknown(cx, map, VALID_ARTIFACT_FIELDS, ParseError.InvalidFieldName);
+
+        const name_cx = cx.at("name");
+        const name_raw = try requireScalar(name_cx, map.get("name") orelse
+            return name_cx.fail(
+                ParseError.InvalidFieldName,
+                null,
+                "Missing artifact field 'name'",
+            ));
+        const name = parseStringField(name_raw) catch return name_cx.failf(
+            ParseError.InvalidArtifactName,
+            null,
+            "Invalid artifact name '{s}'",
+            .{name_raw},
+        );
+        if (!validateArtifactName(name)) return name_cx.failf(
+            ParseError.InvalidArtifactName,
+            null,
+            "Invalid artifact name '{s}': use letters, digits, '-', '_' and '.'",
+            .{name_raw},
+        );
+
+        if (seen_specs.get(name)) |_| return name_cx.failf(
+            ParseError.DuplicateArtifactName,
+            null,
+            "Duplicate artifact name '{s}'",
+            .{name},
+        );
+
+        const path_cx = cx.at("path");
+        const path_raw = try requireScalar(path_cx, map.get("path") orelse
+            return path_cx.fail(
+                ParseError.InvalidFieldName,
+                null,
+                "Missing artifact field 'path'",
+            ));
+        const path = parseStringField(path_raw) catch return path_cx.failf(
+            ParseError.InvalidArtifactPath,
+            null,
+            "Invalid artifact path '{s}'",
+            .{path_raw},
+        );
+        if (!validateArtifactPath(path)) return path_cx.failf(
+            ParseError.InvalidArtifactPath,
+            null,
+            "Invalid artifact path '{s}': must be relative without '..'",
+            .{path_raw},
+        );
+
+        var when: task.ArtifactWhen = .success;
+        if (map.get("when")) |when_val| {
+            const when_cx = cx.at("when");
+            const when_raw = try requireScalar(when_cx, when_val);
+            when = blk: {
+                const trimmed = try parseStringField(when_raw);
+                break :blk std.meta.stringToEnum(task.ArtifactWhen, trimmed) orelse
+                    error.InvalidArtifactWhen;
+            } catch return when_cx.failf(
+                ParseError.InvalidArtifactWhen,
+                null,
+                "Invalid artifact when '{s}'",
+                .{when_raw},
+            );
+        }
+
+        const a_name = try cx.gpa.dupe(u8, name);
+        errdefer cx.gpa.free(a_name);
+        const a_path = try cx.gpa.dupe(u8, path);
+        errdefer cx.gpa.free(a_path);
+        specs.appendAssumeCapacity(.{
+            .name = a_name,
+            .path = a_path,
+            .when = when,
+        });
+        seen_specs.putAssumeCapacity(a_name, {});
+    }
+
+    return specs.toOwnedSlice(cx.gpa);
+}
+
 /// Parse a time from a string.
 ///
 /// Formats:
@@ -913,12 +1038,20 @@ fn parseJob(
     };
     errdefer if (job_sync) |s| s.deinit(cx.gpa);
 
+    // Declared artifact outputs
+    const job_artifacts: []task.ArtifactSpec = blk: {
+        const artifacts_val = map.get("artifacts") orelse break :blk &.{};
+        break :blk try parseArtifacts(cx.at("artifacts"), artifacts_val);
+    };
+    errdefer task.freeArtifactSpecs(cx.gpa, job_artifacts);
+
     return .{
         .name = try cx.gpa.dupe(u8, name),
         .steps = try steps.toOwnedSlice(cx.gpa),
         .run_on = try run_on.dupe(cx.gpa),
         .deps = deps,
         .sync = job_sync,
+        .artifacts = job_artifacts,
     };
 }
 
@@ -1167,6 +1300,52 @@ test "duplicate_job" {
     ;
     const t = parseTaskBuffer(std.testing.io, std.testing.allocator, source);
     try std.testing.expect(t == ParseError.DuplicateKey);
+}
+
+test "parse_artifacts" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const source =
+        \\ name: test
+        \\ jobs:
+        \\   job1:
+        \\     steps: []
+        \\     artifacts:
+        \\       - name: "out"
+        \\         path: "build/output"
+        \\       - name: "logs"
+        \\         path: "build/logs/*.log"
+        \\         when: always
+    ;
+    const t = try parseTaskBuffer(io, gpa, source);
+    defer t.deinit(gpa);
+
+    const job = t.jobs.get("job1").?;
+    try std.testing.expectEqual(@as(usize, 2), job.artifacts.len);
+    try std.testing.expectEqualStrings("out", job.artifacts[0].name);
+    try std.testing.expectEqualStrings("build/output", job.artifacts[0].path);
+    try std.testing.expectEqual(task.ArtifactWhen.success, job.artifacts[0].when);
+    try std.testing.expectEqualStrings("logs", job.artifacts[1].name);
+    try std.testing.expectEqualStrings("build/logs/*.log", job.artifacts[1].path);
+    try std.testing.expectEqual(task.ArtifactWhen.always, job.artifacts[1].when);
+}
+
+test "parse_artifacts_duplicate_name" {
+    const source =
+        \\ name: test
+        \\ jobs:
+        \\   job1:
+        \\     steps: []
+        \\     artifacts:
+        \\       - name: "out"
+        \\         path: "build/output"
+        \\       - name: "out"
+        \\         path: "build/logs"
+    ;
+    try std.testing.expect(
+        parseTaskBuffer(std.testing.io, std.testing.allocator, source) ==
+            ParseError.DuplicateArtifactName,
+    );
 }
 
 test "empty_id" {
