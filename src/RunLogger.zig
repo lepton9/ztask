@@ -3,6 +3,7 @@ const data = @import("data.zig");
 
 const TaskRunMetadata = data.TaskRunMetadata;
 const JobRunMetadata = data.JobRunMetadata;
+const ArtifactRecord = data.ArtifactRecord;
 
 /// Logger for task and job execution logs and metadata.
 pub const RunLogger = @This();
@@ -116,11 +117,19 @@ pub fn initJobMeta(
     defer file.close(self.io);
 
     // Reset job metadata
-    meta.status = .pending;
-    meta.start_time_ms = null;
-    meta.end_time_ms = null;
-
+    meta.reset(gpa);
     try self.logJobMetadata(gpa, meta);
+}
+
+/// Get and allocate the artifact store directory of a job in the
+/// current run.
+pub fn jobArtifactsPath(
+    self: *RunLogger,
+    gpa: std.mem.Allocator,
+    job_name: []const u8,
+) ![]u8 {
+    const run_path = self.run_path orelse return error.NoRunDirectory;
+    return std.fs.path.join(gpa, &.{ run_path, "jobs", job_name, "artifacts" });
 }
 
 /// Add content to the end of the job log file

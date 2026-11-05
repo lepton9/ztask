@@ -6,6 +6,7 @@ const localrunner = @import("../runner/localrunner.zig");
 const remote = @import("../remote/remote_manager.zig");
 const queue_zig = @import("../types/queue.zig");
 const RunLogger = @import("../RunLogger.zig");
+const artifacts = @import("../artifacts.zig");
 
 const Queue = queue_zig.Queue;
 const RunnerPool = @import("../runner/runnerpool.zig").RunnerPool;
@@ -34,6 +35,24 @@ const JobNode = localrunner.JobNode;
 const Result = localrunner.Result;
 const LogEvent = localrunner.LogEvent;
 const LogQueue = localrunner.LogQueue;
+
+/// A queued artifact collection of a finished local job.
+const CollectionRequest = struct {
+    node: *JobNode,
+    /// Job workspace path.
+    workspace: []u8,
+    /// Artifact store directory of the job in the current run.
+    store: []u8,
+    /// Declared artifacts.
+    specs: []const task_zig.ArtifactSpec,
+    success: bool,
+};
+
+/// The outcome of one artifact collection.
+const CollectionDone = struct {
+    node: *JobNode,
+    records: ?[]data.ArtifactRecord,
+};
 
 /// Scheduler -> TaskManager event sink.
 pub const EventSink = struct {
@@ -119,6 +138,13 @@ pub const Scheduler = struct {
     /// Queue for job logs
     log_queue: LogQueue,
 
+    /// Queue of settled artifact collections.
+    collection_done: queue_zig.MutexQueue(CollectionDone),
+    /// Number of enqueued artifact collections whose outcome was not
+    /// drained yet.
+    pending_collections: usize = 0,
+    collection_group: std.Io.Group = .init,
+
     /// Logger to write metadata files and job logs.
     run_logger: RunLogger,
     /// Metadata for the current task run.
@@ -188,6 +214,7 @@ pub const Scheduler = struct {
             .result_queue = .init(result_buffer),
             .result_buffer = result_buffer,
             .log_queue = .init(io),
+            .collection_done = try .initCapacity(io, gpa, node_n),
             .status = .inactive,
             .run_logger = try .init(io, gpa, tasks_path, task_meta.task_id),
             .task_meta = task_meta,
@@ -195,7 +222,11 @@ pub const Scheduler = struct {
             .event_sink = event_sink,
             .work_notify = work_notify,
         };
-        if (work_notify) |notify| scheduler.log_queue.setNotify(notify);
+
+        if (work_notify) |notify| {
+            scheduler.log_queue.setNotify(notify);
+            scheduler.collection_done.setNotify(notify);
+        }
 
         // Build the job node DAG
         try scheduler.buildDAG();
@@ -215,6 +246,13 @@ pub const Scheduler = struct {
 
     pub fn deinit(self: *Scheduler) void {
         if (self.status == .running) return;
+
+        self.collection_group.cancel(self.io);
+        while (self.collection_done.pop()) |done| {
+            self.pending_collections -= 1;
+            if (done.records) |records| data.ArtifactRecord.freeSlice(self.gpa, records);
+        }
+        self.collection_done.deinit(self.gpa);
 
         self.registrations.deinit(self.gpa);
         for (self.nodes) |*node| node.deinit(self.gpa);
@@ -236,6 +274,8 @@ pub const Scheduler = struct {
         self.log_queue.deinit(self.gpa);
         self.run_logger.deinit(self.gpa);
         self.task_meta.deinit(self.gpa);
+        var meta_it = self.job_metas.iterator();
+        while (meta_it.next()) |entry| entry.value_ptr.reset(self.gpa);
         self.job_metas.deinit(self.gpa);
         self.gpa.destroy(self);
     }
@@ -313,6 +353,12 @@ pub const Scheduler = struct {
         self.status = .running;
 
         self.cancelAllRemoteJobs();
+
+        // Clear stale artifact collections
+        while (self.collection_done.pop()) |done| {
+            self.pending_collections -= 1;
+            if (done.records) |records| data.ArtifactRecord.freeSlice(self.gpa, records);
+        }
 
         // Reset job nodes
         for (self.nodes) |*node| {
@@ -462,6 +508,7 @@ pub const Scheduler = struct {
         } });
 
         self.cancelAllRemoteJobs();
+        self.cancelCollections();
 
         // Force stop running local runners
         var it = self.active_runners.iterator();
@@ -554,6 +601,7 @@ pub const Scheduler = struct {
     pub fn update(self: *Scheduler, full_drain: bool) bool {
         var pending = self.handleLogs(full_drain);
         if (self.handleResults(full_drain)) pending = true;
+        if (self.handleCollections(full_drain)) pending = true;
         return pending;
     }
 
@@ -586,6 +634,24 @@ pub const Scheduler = struct {
                     },
                 }
             }
+        }
+    }
+
+    /// Handle the settled artifact collections. Returns true when there
+    /// are more collections left to handle.
+    fn handleCollections(self: *Scheduler, full_drain: bool) bool {
+        const started = std.Io.Timestamp.now(self.io, .awake);
+        while (true) {
+            if (!full_drain and
+                started.untilNow(self.io, .awake).toNanoseconds() >= DRAIN_BUDGET_NS)
+                return !self.collection_done.empty();
+
+            const done = self.collection_done.pop() orelse {
+                if (self.status == .running) self.tryCompleteTask();
+                return false;
+            };
+            self.pending_collections -= 1;
+            self.attachJobArtifacts(done.node, done.records);
         }
     }
 
@@ -674,6 +740,9 @@ pub const Scheduler = struct {
         }
         node.status = status;
 
+        // Queue collection of the declared artifacts of the finished job
+        self.collectArtifacts(node, result.success);
+
         for (node.getDependents()) |dep| {
             dep.dependencyDone();
             if (dep.readyToRun()) {
@@ -683,8 +752,108 @@ pub const Scheduler = struct {
         }
         if (self.status == .running) {
             self.tryScheduleJobs();
-            if (self.allJobsCompleted()) self.completeTask();
+            self.tryCompleteTask();
         }
+    }
+
+    /// Queue collection of the declared artifacts of a finished local
+    /// job into the run's artifact directory.
+    fn collectArtifacts(self: *Scheduler, node: *JobNode, success: bool) void {
+        if (node.ptr.artifacts.len == 0) return;
+        if (self.status != .running) return;
+
+        if (node.ptr.run_on == .remote) {
+            // TODO: remote collection
+            return;
+        }
+
+        const workspace = task_zig.normalizePath(
+            self.io,
+            self.gpa,
+            self.task.cwd orelse ".",
+            .{},
+        ) catch |err| {
+            log.warn(
+                "Failed to resolve artifact workspace of job '{s}': {s}",
+                .{ node.ptr.name, @errorName(err) },
+            );
+            return;
+        };
+
+        const store = self.run_logger.jobArtifactsPath(
+            self.gpa,
+            node.ptr.name,
+        ) catch |err| {
+            self.gpa.free(workspace);
+            log.warn(
+                "Failed to resolve artifact directory of job '{s}': {s}",
+                .{ node.ptr.name, @errorName(err) },
+            );
+            return;
+        };
+
+        self.pending_collections += 1;
+        const request: CollectionRequest = .{
+            .node = node,
+            .workspace = workspace,
+            .store = store,
+            .specs = node.ptr.artifacts,
+            .success = success,
+        };
+        self.collection_group.concurrent(self.io, runCollection, .{
+            self, request,
+        }) catch runCollection(self, request) catch {};
+    }
+
+    /// Body of one artifact collection task of `collection_group`.
+    fn runCollection(
+        self: *Scheduler,
+        request: CollectionRequest,
+    ) std.Io.Cancelable!void {
+        defer {
+            self.gpa.free(request.workspace);
+            self.gpa.free(request.store);
+        }
+        const records = artifacts.collect(
+            self.io,
+            self.gpa,
+            request.workspace,
+            request.store,
+            request.specs,
+            request.success,
+        ) catch |err| blk: {
+            if (err != error.Canceled) log.warn(
+                "Failed to collect artifacts of job '{s}': {s}",
+                .{ request.node.ptr.name, @errorName(err) },
+            );
+            break :blk null;
+        };
+        self.collection_done.appendAssumeCapacity(.{
+            .node = request.node,
+            .records = records,
+        });
+    }
+
+    /// Cancel the artifact collections of the current run.
+    fn cancelCollections(self: *Scheduler) void {
+        self.collection_group.cancel(self.io);
+        while (self.collection_done.pop()) |done| {
+            self.pending_collections -= 1;
+            if (done.records) |records| data.ArtifactRecord.freeSlice(self.gpa, records);
+        }
+    }
+
+    /// Attach collected artifact records to the metadata of a finished
+    /// job and rewrite the metadata file.
+    pub fn attachJobArtifacts(
+        self: *Scheduler,
+        node: *JobNode,
+        records: ?[]data.ArtifactRecord,
+    ) void {
+        var job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
+        if (job_meta.artifacts) |old| data.ArtifactRecord.freeSlice(self.gpa, old);
+        job_meta.artifacts = records;
+        if (records != null) self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
     }
 
     /// Emit an event to the sink if it is set.
@@ -695,11 +864,17 @@ pub const Scheduler = struct {
 
     /// Check if task is being executed
     fn allJobsCompleted(self: *Scheduler) bool {
+        if (self.pending_collections != 0) return false;
         for (self.nodes) |node| switch (node.status) {
             .pending, .running, .ready => return false,
             else => continue,
         };
         return true;
+    }
+
+    /// Complete the task if all jobs and artifact collections settled.
+    fn tryCompleteTask(self: *Scheduler) void {
+        if (self.allJobsCompleted()) self.completeTask();
     }
 
     /// Check if the task has any failed jobs.
