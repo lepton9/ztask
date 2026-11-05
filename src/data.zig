@@ -101,8 +101,13 @@ pub const JobRunMetadata = struct {
     }
 
     pub fn deinit(self: *JobRunMetadata, gpa: std.mem.Allocator) void {
+        self.reset(gpa);
         gpa.free(self.job_name);
+    }
+
+    pub fn reset(self: *JobRunMetadata, gpa: std.mem.Allocator) void {
         if (self.artifacts) |records| ArtifactRecord.freeSlice(gpa, records);
+        self.* = .{ .job_name = self.job_name };
     }
 };
 
