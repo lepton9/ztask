@@ -137,6 +137,18 @@ pub const Directory = struct {
         file.temp_path = null;
     }
 
+    /// Copy the file at `from_rel` to `to_rel` inside the root.
+    pub fn copyFile(self: *const Directory, from_rel: []const u8, to_rel: []const u8) !void {
+        const from = try self.resolve(from_rel);
+        defer self.gpa.free(from);
+        const to = try self.resolve(to_rel);
+        defer self.gpa.free(to);
+
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(to)) |dir| try cwd.createDirPath(self.io, dir);
+        try cwd.copyFile(from, .cwd(), to, self.io, .{});
+    }
+
     /// Returns `std.Io.File.Stat` of the file at the relative path.
     pub fn statFile(self: *const Directory, rel_path: []const u8) !std.Io.File.Stat {
         const full = try self.resolve(rel_path);

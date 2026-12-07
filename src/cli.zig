@@ -763,6 +763,7 @@ fn cmdAddFn(ptr: *anyopaque) !void {
             error.ErrorOpenFile => ctx.fatal("Failed to open file: {s}", .{path}),
             error.NotFileOrDir => ctx.fatal("Not a file or a directory: '{s}'", .{path}),
             error.InvalidTaskFile => ctx.fatal("Not a task file", .{}),
+            // TODO: add better error info. Which task exists
             error.TaskExists => ctx.fatal("Task already exists", .{}),
             else => ctx.fatal("Error: {any}", .{err}),
         }

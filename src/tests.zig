@@ -794,9 +794,24 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
     const conn = try fx.acceptConn();
     defer conn.deinit();
 
+    const job_id: u64 = 500;
+
+    // TODO: run is needed before doing a pull sync sync.
+    // The job needs to be retained on the agent before sync.
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .ephemeral,
+        .steps = .empty,
+        .sync = .pull,
+        .post_pull = true,
+    } });
+    (try conn.expectNextMsg(.job_start)).deinit();
+    (try conn.expectNextMsg(.job_finish)).deinit();
+
     // The pull's producer queues the manifest, then serves the file
     // requested by the manager.
-    const job_id: u64 = 500;
     try conn.send(.{ .sync_begin = .{
         .job_id = job_id,
         .task_id = task_id,
@@ -841,6 +856,19 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
     defer conn2.deinit();
 
     const job_id2: u64 = 501;
+
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id2,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .persistent,
+        .steps = .empty,
+        .sync = .pull,
+        .post_pull = true,
+    } });
+    (try conn.expectNextMsg(.job_start)).deinit();
+    (try conn.expectNextMsg(.job_finish)).deinit();
+
     try conn2.send(.{ .sync_begin = .{
         .job_id = job_id2,
         .task_id = task_id,
@@ -863,9 +891,11 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
     defer done2.deinit();
 
     try conn2.send(.{ .sync_end = .{ .job_id = job_id2 } });
+    try conn2.send(.{ .release_job = .{ .job_id = job_id2 } });
 
+    // TODO: extract a reusable helper util waitAgentIdle
     waited = 0;
-    while (fx.agent.syncs.count() != 0) {
+    while (fx.agent.jobs.count() != 0) {
         try expect(waited < 500);
         waited += 1;
         try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
@@ -904,6 +934,7 @@ test "remote_sync_ephemeral_pull_lifecycle" {
         .workspace = .ephemeral,
         .sync = .pull,
         .steps = .fromSlice(&slow_steps),
+        .post_pull = true,
     } });
     const started = try conn.expectNextMsg(.job_start);
     defer started.deinit();
@@ -954,6 +985,7 @@ test "remote_sync_ephemeral_pull_lifecycle" {
 
     // The settled collection frees the retained workspace
     try conn.send(.{ .sync_end = .{ .job_id = 600 } });
+    try conn.send(.{ .release_job = .{ .job_id = 600 } });
     try testutil.waitRemoved(io, staging0);
 
     // A held run cancelled before its pull starts is released too
@@ -986,6 +1018,7 @@ test "remote_sync_ephemeral_pull_lifecycle" {
 
     const staging2 = try env.stagingPath(task_id, job_name, 602);
     defer gpa.free(staging2);
+    try conn.send(.{ .release_job = .{ .job_id = 602 } });
     try testutil.waitRemoved(io, staging2);
 
     var waited: usize = 0;

@@ -23,6 +23,8 @@ const HEARTBEAT_FREQ_S = 10;
 const JobEntry = struct {
     job: task.Job,
     node: JobNode,
+    /// Owned copy of the dispatch's task id.
+    task_id: []u8,
     /// Workspace the job runs in.
     workspace: sync.fs.Workspace,
     /// Set while the job waits for its workspace transfer to finish.
@@ -31,8 +33,9 @@ const JobEntry = struct {
     queued: bool = false,
     /// Set once the job's result was processed.
     finished: bool = false,
-    /// Whether the dispatch plans a post-job pull. A finished job then
-    /// keeps its workspace until the pull settles.
+    /// TODO: rename to retain?
+    /// Whether the manager plans post-job pulls. A finished job then
+    /// keeps its workspace until it is released.
     post_pull: bool = false,
 };
 
@@ -63,6 +66,8 @@ pub const RemoteAgent = struct {
     incoming_frames: MutexQueue(protocol.OwnedMsg),
     /// Worker threads pumping the connection.
     workers: ?*Connection.Workers = null,
+    /// Serializes teardown.
+    stop_mutex: std.Io.Mutex = .init,
     /// Filesystem layout for sync workspaces.
     workspaces: workspace.Store,
 
@@ -129,8 +134,8 @@ pub const RemoteAgent = struct {
     }
 
     pub fn deinit(self: *RemoteAgent) void {
-        self.stopWorkers();
         self.running.store(false, .seq_cst);
+        self.stopWorkers();
         self.pool.cancelWaiter(self);
         var active = self.active_runners.iterator();
         while (active.next()) |entry| {
@@ -259,6 +264,8 @@ pub const RemoteAgent = struct {
 
     /// Stop and free the connection workers, if any.
     fn stopWorkers(self: *RemoteAgent) void {
+        self.stop_mutex.lockUncancelable(self.io);
+        defer self.stop_mutex.unlock(self.io);
         self.stopSyncTransfers();
         if (self.workers) |workers| {
             workers.stop(&self.connection);
@@ -292,7 +299,7 @@ pub const RemoteAgent = struct {
                     self.failDispatch(m.job_id, @errorName(err));
                 },
             },
-            .cancel_job => |m| self.cancelJob(m),
+            .release_job => |m| self.releaseJob(m),
             .error_msg => |m| {
                 self.writeStatus(
                     "Remote server error ({s}/{d}): {s}\n",
@@ -396,12 +403,21 @@ pub const RemoteAgent = struct {
                 };
             },
             .pull => blk: {
-                // A pull collects a finished run. Reject it while the
-                // job has not finished yet or still waits for its push.
-                if (self.jobs.getPtr(msg.job_id)) |e| {
-                    const entry = e.*;
-                    if (!entry.finished or entry.awaiting_sync)
-                        return error.JobRunning;
+                // TODO: create the workspace if not retained?
+                // Sent a pull request without a run_job
+
+                // A pull collects the outputs of the retained job.
+                const entry = self.jobs.getPtr(msg.job_id) orelse {
+                    log.warn("Rejected pull for job {x} without a retained job", .{msg.job_id});
+                    return error.JobNotRetained;
+                };
+                if (!entry.*.finished or entry.*.awaiting_sync)
+                    return error.JobRunning;
+                if (!std.mem.eql(u8, entry.*.task_id, msg.task_id) or
+                    !std.mem.eql(u8, entry.*.job.name, msg.job_name))
+                {
+                    log.warn("Rejected pull for job {x} with a mismatching identity", .{msg.job_id});
+                    return error.WorkspaceMismatch;
                 }
                 const root = try sync.pullSource(
                     self.gpa,
@@ -496,13 +512,26 @@ pub const RemoteAgent = struct {
     /// Validate and commit a finished transfer, then run any job waiting on it.
     fn handleSyncEnd(self: *RemoteAgent, msg: protocol.SyncEndMsg) void {
         const st = self.syncs.get(msg.job_id) orelse {
-            self.sendSyncAck(msg.job_id, false, "unknown workspace transfer");
+            self.sendSyncAckClose(msg.job_id);
             return;
         };
         if (st.receiver() != null) return st.receive(.end);
-        // Sender role (pull)
-        self.shutdownSync(msg.job_id);
-        self.removeJob(msg.job_id);
+        self.closeSyncLeg(msg.job_id);
+    }
+
+    /// Close the current pull leg of a retained job.
+    fn closeSyncLeg(self: *RemoteAgent, job_id: u64) void {
+        const kv = self.syncs.fetchRemove(job_id) orelse {
+            self.sendSyncAckClose(job_id);
+            return;
+        };
+        kv.value.shutdown(self.gpa);
+        self.sendSyncAckClose(job_id);
+    }
+
+    /// Queue the positive close acknowledgment of a pull leg.
+    fn sendSyncAckClose(self: *RemoteAgent, job_id: u64) void {
+        self.sendSyncAck(job_id, true, null);
     }
 
     /// Settle a tracked transfer. Commit the receiver, release a
@@ -594,6 +623,8 @@ pub const RemoteAgent = struct {
 
         const entry = try self.gpa.create(JobEntry);
         errdefer self.gpa.destroy(entry);
+        const task_id = try self.gpa.dupe(u8, msg.task_id);
+        errdefer self.gpa.free(task_id);
         const job_name = try self.gpa.dupe(u8, msg.job_name);
         errdefer self.gpa.free(job_name);
         const steps = try msg.copySteps(self.gpa);
@@ -605,11 +636,9 @@ pub const RemoteAgent = struct {
         entry.* = .{
             .job = .{ .name = job_name, .steps = steps },
             .node = .{ .ptr = undefined, .id = msg.job_id },
+            .task_id = task_id,
             .workspace = ws,
-            .post_pull = if (msg.sync) |plan|
-                (plan == .pull or plan == .both) and msg.workspace != .none
-            else
-                false,
+            .post_pull = msg.post_pull,
         };
         entry.node.ptr = &entry.job;
         try self.jobs.put(self.gpa, msg.job_id, entry);
@@ -674,6 +703,7 @@ pub const RemoteAgent = struct {
     fn destroyJobEntry(self: *RemoteAgent, entry: *JobEntry) void {
         entry.node.deinit(self.gpa);
         entry.job.deinit(self.gpa);
+        self.gpa.free(entry.task_id);
         entry.workspace.deinit();
         self.gpa.destroy(entry);
     }
@@ -771,11 +801,11 @@ pub const RemoteAgent = struct {
         };
     }
 
-    /// Cancel a job from running.
+    /// Release a job.
     ///
-    /// Force stops the runner if active, otherwise removes the job from the
-    /// queue or its pending transfer. Always tears down a matching transfer.
-    fn cancelJob(self: *RemoteAgent, msg: protocol.CancelJobMsg) void {
+    /// Stops a running job, otherwise removes it from the queue or its
+    /// pending transfer.
+    fn releaseJob(self: *RemoteAgent, msg: protocol.ReleaseJobMsg) void {
         self.shutdownSync(msg.job_id);
         if (self.jobs.get(msg.job_id)) |entry| {
             if (self.active_runners.fetchRemove(&entry.node)) |kv| {
@@ -884,13 +914,13 @@ pub const RemoteAgent = struct {
                 // Notify the manager that the job is done
                 self.reportJobEnd(job_id, res.result);
 
-                // Free the job, keeping the workspace of a successful
-                // run whose dispatch plans a post-job pull
+                // Free the job, keeping the workspace of a finished run
+                // whose manager plans post-job pulls.
                 if (self.jobs.getPtr(job_id)) |e| blk: {
                     const entry = e.*;
                     entry.finished = true;
                     entry.queued = false;
-                    if (entry.post_pull and res.result.success) break :blk;
+                    if (entry.post_pull) break :blk;
                     // Remove if no post-run pull
                     _ = self.jobs.remove(job_id);
                     self.destroyJobEntry(entry);

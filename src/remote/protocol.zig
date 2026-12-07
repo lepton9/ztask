@@ -106,7 +106,7 @@ pub const Msg = union(enum) {
     job_log: JobLogMsg,
     job_finish: JobEndMsg,
     run_job: RunJobMsg,
-    cancel_job: CancelJobMsg,
+    release_job: ReleaseJobMsg,
     error_msg: ErrorMsg,
     sync_begin: SyncBeginMsg,
     manifest: ManifestMsg,
@@ -295,6 +295,10 @@ pub const RunJobMsg = struct {
     workspace: WorkspaceMode,
     /// The dispatch's sync plan.
     sync: ?SyncDirection = null,
+    /// TODO: rename to retain?
+    /// Whether the manager plans post-job pulls, retaining the finished
+    /// job's workspace until it is explicitly released.
+    post_pull: bool = false,
     /// The executed steps of this job.
     steps: ListView(task.Step),
 
@@ -326,7 +330,7 @@ pub const ErrorMsg = struct {
     message: []const u8,
 };
 
-pub const CancelJobMsg = struct {
+pub const ReleaseJobMsg = struct {
     job_id: u64,
 };
 
@@ -429,7 +433,7 @@ pub const FileDoneMsg = struct {
     hash: ?[]const u8 = null,
 };
 
-/// The transfer is complete; validate and commit.
+/// The transfer is complete. Validate and commit.
 pub const SyncEndMsg = struct {
     /// Globally unique dispatch id the transfer belongs to.
     job_id: u64,
@@ -631,6 +635,8 @@ fn deserializeField(
 pub fn ListView(comptime T: type) type {
     return struct {
         const Self = @This();
+
+        pub const empty: Self = .{};
 
         /// Type of the elements in the list.
         pub const ItemType = T;
@@ -1023,15 +1029,31 @@ test "run_job" {
         const planned_parsed = try Msg.parse(planned_serialized);
         try expectEqual(planned.sync, planned_parsed.run_job.sync);
     }
+
+    // `post_pull` round-trips in both states
+    inline for (.{ false, true }) |post_pull| {
+        const planned: RunJobMsg = .{
+            .job_id = 113,
+            .task_id = "task-111",
+            .job_name = "build",
+            .workspace = .none,
+            .post_pull = post_pull,
+            .steps = .fromSlice(&steps),
+        };
+        const planned_serialized = try serialize(gpa, .{ .run_job = planned });
+        defer gpa.free(planned_serialized);
+        const planned_parsed = try Msg.parse(planned_serialized);
+        try expectEqual(post_pull, planned_parsed.run_job.post_pull);
+    }
 }
 
-test "cancel_job" {
+test "release_job" {
     const gpa = std.testing.allocator;
-    const msg: CancelJobMsg = .{ .job_id = 1 };
-    const serialized = try serialize(gpa, .{ .cancel_job = msg });
+    const msg: ReleaseJobMsg = .{ .job_id = 1 };
+    const serialized = try serialize(gpa, .{ .release_job = msg });
     defer gpa.free(serialized);
     const parsed = try Msg.parse(serialized);
-    try std.testing.expect(msg.job_id == parsed.cancel_job.job_id);
+    try std.testing.expect(msg.job_id == parsed.release_job.job_id);
 }
 
 test "error_message" {

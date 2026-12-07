@@ -2,6 +2,8 @@ const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
 const protocol = @import("protocol.zig");
 const sync = @import("sync.zig");
+const data = @import("../data.zig");
+const paths = @import("../paths.zig");
 
 const task = @import("../types/task.zig");
 const RemoteRunSpec = task.RemoteRunSpec;
@@ -14,6 +16,7 @@ const MutexQueue = @import("../types/queue.zig").MutexQueue;
 const Notify = @import("../types/queue.zig").Notify;
 const ResultError = localrunner.ResultError;
 const ExecResult = localrunner.ExecResult;
+const Allocator = std.mem.Allocator;
 
 const log = std.log.scoped(.remote_manager);
 
@@ -155,15 +158,46 @@ pub const DispatchRequest = struct {
     agent: RemoteRunSpec,
     /// Serialized `run_job` message.
     run_job_payload: ?[]u8 = null,
-    /// Owned copy of the sync inputs.
-    sync: ?SyncSpec = null,
     /// Socket handle of the connected remote agent the job was
     /// dispatched over. Set once the entry enters `dispatched_jobs`.
     agent_fd: ?std.Io.net.Socket.Handle = null,
     /// Absolute time after which a dispatch with no matching runner fails.
     deadline_ms: ?i64 = null,
-    /// Set once the post-job pull transfer of this dispatch started.
-    pulling: bool = false,
+    /// Owned copy of the sync inputs.
+    sync: ?SyncSpec = null,
+    /// Queued post-job phases in execution order.
+    post_job: [2]PostJobPhase = .{ .none, .none },
+    /// Number of queued post-job phases.
+    post_job_len: u2 = 0,
+    /// Index of the currently executing phase.
+    post_job_next: u2 = 0,
+    /// Whether the close acknowledgment of a settled leg is pending.
+    awaiting_close: bool = false,
+    /// Awake-clock time the close wait started at.
+    close_started_ms: i64 = 0,
+
+    const PostJobPhase = enum { none, workspace_pull };
+
+    /// Queue `phase` to be executed after the queued phases.
+    fn pushPhase(self: *DispatchRequest, phase: PostJobPhase) void {
+        std.debug.assert(self.post_job_len < self.post_job.len);
+        self.post_job[self.post_job_len] = phase;
+        self.post_job_len += 1;
+    }
+
+    /// The phase currently executing, or `.none`.
+    fn currentPhase(self: *const DispatchRequest) PostJobPhase {
+        if (self.post_job_next == 0 or self.post_job_next > self.post_job_len) return .none;
+        return self.post_job[self.post_job_next - 1];
+    }
+
+    /// Start the next queued phase, consuming it. `.none` once every
+    /// phase finished.
+    fn nextPhase(self: *DispatchRequest) PostJobPhase {
+        if (self.post_job_next >= self.post_job_len) return .none;
+        defer self.post_job_next += 1;
+        return self.post_job[self.post_job_next];
+    }
 
     const RETRY_TIMEOUT_MS = 5 * std.time.ms_per_s;
 
@@ -185,6 +219,8 @@ pub const DispatchRequest = struct {
 
 /// Fail a workspace transfer once no frame was queued for this long.
 const SYNC_STALL_TIMEOUT_MS: i64 = 60 * std.time.ms_per_s;
+/// Resolve a post-job leg whose close acknowledgment is pending this long.
+const CLOSE_ACK_TIMEOUT_MS: i64 = 15 * std.time.ms_per_s;
 /// Min interval between throttled sync progress.
 const SYNC_PROGRESS_INTERVAL_MS: i64 = 500;
 
@@ -200,6 +236,9 @@ fn syncProducerDoneHook(ptr: *anyopaque, t: *sync.Transfer) void {
     self.wake();
 }
 
+/// Kind of a tracked transfer leg.
+const LegKind = enum { workspace };
+
 /// Immutable fields of a transfer's sync events.
 const SyncLabel = struct {
     gpa: std.mem.Allocator,
@@ -207,6 +246,8 @@ const SyncLabel = struct {
     task_id: []u8,
     mode: SyncMode,
     direction: SyncDirection,
+    /// Kind of the leg the label belongs to.
+    leg: LegKind,
 
     fn free(ptr: *anyopaque) void {
         const self: *SyncLabel = @ptrCast(@alignCast(ptr));
@@ -214,6 +255,11 @@ const SyncLabel = struct {
         self.gpa.destroy(self);
     }
 };
+
+/// The sync label of a tracked transfer.
+inline fn syncLabel(st: *const sync.Transfer) *SyncLabel {
+    return @ptrCast(@alignCast(st.state.?));
+}
 
 /// Emit the throttled progress of a transfer.
 fn syncProgressHook(ptr: *anyopaque, t: *sync.Transfer, p: sync.Transfer.Progress) void {
@@ -494,6 +540,7 @@ pub const RemoteManager = struct {
             self.reapDeadAgents() catch |err|
                 log.err("Failed to remove dead remote agents: {s}", .{@errorName(err)});
             self.reapStalledSyncs();
+            self.reapClosingJobs();
             self.dispatchJobs() catch |err|
                 log.err("Failed to dispatch remote jobs: {s}", .{@errorName(err)});
             self.sweepSyncs();
@@ -562,22 +609,26 @@ pub const RemoteManager = struct {
         job_name: []const u8,
         agent: RemoteRunSpec,
         steps: []const task.Step,
-        spec: ?SyncSpec,
+        sync_spec: ?SyncSpec,
     ) error{ OutOfMemory, FrameTooLarge, Closed }!u64 {
         const dispatch_id = self.next_dispatch_id.fetchAdd(1, .monotonic);
 
-        const sync_spec: ?SyncSpec = if (spec) |s| blk: {
+        const sync_s: ?SyncSpec = if (sync_spec) |s| blk: {
             if (s.mode == .none) break :blk null;
             break :blk try s.dupe(self.gpa);
         } else null;
-        errdefer if (sync_spec) |*s| s.deinit(self.gpa);
+        errdefer if (sync_s) |*s| s.deinit(self.gpa);
+
+        const post_pull = (sync_s != null and
+            (sync_s.?.direction == .pull or sync_s.?.direction == .both));
 
         const run_job_payload = try protocol.serialize(self.gpa, .{ .run_job = .{
             .job_id = dispatch_id,
             .task_id = task_id,
             .job_name = job_name,
-            .workspace = if (sync_spec) |s| s.mode else .none,
-            .sync = if (sync_spec) |s| s.direction else null,
+            .workspace = if (sync_s) |s| s.mode else .none,
+            .sync = if (sync_s) |s| s.direction else null,
+            .post_pull = post_pull,
             .steps = .fromSlice(steps),
         } });
         errdefer self.gpa.free(run_job_payload);
@@ -603,7 +654,7 @@ pub const RemoteManager = struct {
             .job_name = job_name_copy,
             .agent = .{ .name = agent_name, .addr = agent_addr },
             .run_job_payload = run_job_payload,
-            .sync = sync_spec,
+            .sync = sync_s,
         } });
         return dispatch_id;
     }
@@ -751,12 +802,12 @@ pub const RemoteManager = struct {
             .job_log => |m| {
                 const req = self.dispatched_jobs.getPtr(m.job_id) orelse return;
                 const task_id = try self.gpa.dupe(u8, req.task_id);
-                const data = try self.gpa.dupe(u8, m.data);
+                const log_data = try self.gpa.dupe(u8, m.data);
                 try self.emitEvent(.{ .job_output = .{
                     .task_id = task_id,
                     .dispatch_id = m.job_id,
                     .step = m.step,
-                    .data = data,
+                    .data = log_data,
                 } });
             },
             .job_finish => |m| try self.handleJobFinish(agent, m),
@@ -779,15 +830,12 @@ pub const RemoteManager = struct {
         agent: *AgentHandle,
         msg: protocol.JobEndMsg,
     ) !void {
-        const kv = self.dispatched_jobs.fetchRemove(msg.job_id) orelse return;
-        var req = kv.value;
+        const req = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        errdefer if (self.dispatched_jobs.fetchRemove(msg.job_id)) |kv| {
+            var dropped = kv.value;
+            self.dropDispatchEntry(&dropped);
+        };
         const spec = req.sync;
-
-        // TODO: pull on failure? a flag for deciding?
-        const pull = msg.success and spec != null and spec.?.mode != .none and
-            (spec.?.direction == .pull or spec.?.direction == .both);
-
-        errdefer req.deinit(self.gpa);
 
         const event = try self.makeJobFinishedEvent(
             req.task_id,
@@ -799,16 +847,18 @@ pub const RemoteManager = struct {
         );
         try self.emitEvent(event);
 
-        if (!pull) {
-            req.deinit(self.gpa);
-            return;
+        // The workspace pull runs for successful jobs whose sync
+        // collects the workspace back. A failed run is never pulled.
+        const sync_pull: bool =
+            msg.success and spec != null and spec.?.mode != .none and
+            (spec.?.direction == .pull or spec.?.direction == .both);
+
+        if (sync_pull) req.pushPhase(.workspace_pull);
+
+        switch (req.nextPhase()) {
+            .workspace_pull => return self.startSyncPull(agent, msg.job_id),
+            .none => return self.finishPostJob(agent, msg.job_id),
         }
-        // The dispatch entry stays tracked until the pull settles
-        self.dispatched_jobs.put(self.gpa, msg.job_id, req) catch {
-            req.deinit(self.gpa);
-            return;
-        };
-        self.startSyncPull(agent, msg.job_id);
     }
 
     /// Complete a push workspace transfer. Send `run_job` after an
@@ -818,19 +868,28 @@ pub const RemoteManager = struct {
         agent: *AgentHandle,
         msg: protocol.SyncAckMsg,
     ) void {
-        if (!self.syncs.contains(msg.job_id)) return;
         const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
         if (!entry.sentOver(agent.fd())) {
             log.warn("Ignoring sync ack for job {x} from a different agent", .{msg.job_id});
             return;
         }
+        if (entry.awaiting_close) {
+            // Only the positive close acknowledgment advances the phases
+            if (!msg.ok) return;
+            entry.awaiting_close = false;
+            switch (entry.nextPhase()) {
+                .none => return self.finishPostJob(agent, msg.job_id),
+                .workspace_pull => unreachable,
+            }
+        }
+        if (!self.syncs.contains(msg.job_id)) return;
         if (!msg.ok) return self.failSyncedDispatch(
             msg.job_id,
             msg.message orelse "workspace transfer rejected",
         );
         const taken = self.takeSync(msg.job_id) orelse return;
         defer taken.deinit(self.gpa);
-        self.emitSyncTerminal(msg.job_id, taken, .finished);
+        self.emitSyncTerminal(taken, .finished);
         self.sendRunJob(agent, msg.job_id);
     }
 
@@ -921,24 +980,26 @@ pub const RemoteManager = struct {
         } });
     }
 
-    /// Settle a pull transfer. Commit the receiver, report the
-    /// outcome and tell the agent's sender to stop.
+    /// Settle a post-job pull leg. Commit the receiver, report the
+    /// outcome, then close the leg.
     fn settlePull(self: *RemoteManager, job_id: u64, st: *sync.Transfer) void {
         const kv = self.syncs.fetchRemove(job_id) orelse return;
         std.debug.assert(kv.value == st);
+
         defer st.deinit(self.gpa);
         const recv = st.receiver() orelse return;
         const ok = recv.commit();
 
-        self.emitSyncTerminal(job_id, st, if (ok) .finished else .failed);
+        self.emitSyncTerminal(st, if (ok) .finished else .failed);
 
-        const entry = self.dispatched_jobs.fetchRemove(job_id) orelse return;
-        defer entry.value.deinit(self.gpa);
-        const fd = entry.value.agent_fd orelse return;
-        if (self.agents.getPtr(fd)) |agent| if (ok)
-            self.sendSyncEnd(agent, job_id)
-        else
-            self.sendCancelJob(agent, job_id);
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        const fd = entry.agent_fd orelse return;
+        const agent = self.agents.getPtr(fd) orelse return;
+
+        // Close the leg and wait for acknowledgment
+        entry.awaiting_close = true;
+        entry.close_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        self.sendSyncEnd(agent, job_id);
     }
 
     /// Tell the agent a pull transfer is done and its sender can stop.
@@ -949,10 +1010,11 @@ pub const RemoteManager = struct {
         self.sendMessageOwned(agent, payload) catch self.gpa.free(payload);
     }
 
-    /// Tell the agent to cancel a job, tearing down its transfer.
-    fn sendCancelJob(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+    /// Tell the agent to release a job, unloading it from memory. If the
+    /// job is running or has an active sync, it is cancelled.
+    fn sendReleaseJob(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
         const payload = protocol.serialize(self.gpa, .{
-            .cancel_job = .{ .job_id = job_id },
+            .release_job = .{ .job_id = job_id },
         }) catch return;
         self.sendMessageOwned(agent, payload) catch self.gpa.free(payload);
     }
@@ -1046,6 +1108,12 @@ pub const RemoteManager = struct {
             const stall_at = st.lastActivityMs() + SYNC_STALL_TIMEOUT_MS;
             min.set(stall_at);
         }
+        // Check pending leg-close acknowledgments
+        var job_it = self.dispatched_jobs.iterator();
+        while (job_it.next()) |entry| {
+            if (!entry.value_ptr.awaiting_close) continue;
+            min.set(entry.value_ptr.close_started_ms + CLOSE_ACK_TIMEOUT_MS);
+        }
         const deadline = min.time orelse {
             self.deadline_timer.cancel();
             return;
@@ -1117,9 +1185,35 @@ pub const RemoteManager = struct {
         // `.both` should run as a separate `.push` and `.pull` syncs
         std.debug.assert(direction != .both);
 
-        const job_id = entry.dispatch_id;
         const spec = entry.sync orelse return error.NoSyncSpec;
+        const roles = try self.workspaceRoles(entry, direction);
+        const serve: sync.Transfer.Serve = if (spec.mode == .persistent) .requests else .stream;
+        return self.trackTransfer(agent, entry, .workspace, direction, spec.mode, roles, serve);
+    }
 
+    /// Create and track a transfer leg of a dispatch.
+    fn trackTransfer(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        entry: *const DispatchRequest,
+        leg: LegKind,
+        direction: SyncDirection,
+        mode: SyncMode,
+        roles_in: sync.Transfer.Roles,
+        serve: sync.Transfer.Serve,
+    ) !*sync.Transfer {
+        std.debug.assert(direction != .both);
+
+        var roles = roles_in;
+        var consumed = false;
+        errdefer {
+            if (!consumed) {
+                if (roles.receiver) |*r| r.deinit();
+                if (roles.sender) |*s| s.deinit();
+            }
+        }
+
+        const job_id = entry.dispatch_id;
         const st = blk: {
             const wire_link = try sync.WireLink.init(
                 self.gpa,
@@ -1134,19 +1228,20 @@ pub const RemoteManager = struct {
                 .gpa = self.gpa,
                 .manager = self,
                 .task_id = try self.gpa.dupe(u8, entry.task_id),
-                .mode = spec.mode,
+                .mode = mode,
                 .direction = direction,
+                .leg = leg,
             };
             errdefer self.gpa.free(label.task_id);
 
-            break :blk try sync.Transfer.init(
+            const st = try sync.Transfer.init(
                 self.io,
                 self.gpa,
-                try self.transferRoles(entry, direction),
+                roles,
                 .{
                     .id = job_id,
                     .link = wire_link.link(),
-                    .serve = if (spec.mode == .persistent) .requests else .stream,
+                    .serve = serve,
                     .progress_interval_ms = SYNC_PROGRESS_INTERVAL_MS,
                     .state = label,
                     .state_deinit = SyncLabel.free,
@@ -1159,14 +1254,17 @@ pub const RemoteManager = struct {
                     },
                 },
             );
+            consumed = true;
+            break :blk st;
         };
         errdefer st.deinit(self.gpa);
         try self.syncs.put(self.gpa, job_id, st);
         return st;
     }
 
-    /// Build the roles of one transfer from the dispatch's sync spec.
-    fn transferRoles(
+    /// Build the roles of one workspace transfer from the dispatch's
+    /// sync spec.
+    fn workspaceRoles(
         self: *RemoteManager,
         entry: *const DispatchRequest,
         direction: SyncDirection,
@@ -1200,13 +1298,31 @@ pub const RemoteManager = struct {
         entry: *const DispatchRequest,
         direction: SyncDirection,
     ) !void {
-        const job_id = entry.dispatch_id;
         const spec = entry.sync orelse return error.NoSyncSpec;
+        return self.announceTransfer(
+            agent,
+            entry,
+            direction,
+            spec.mode,
+            spec.exclude,
+        );
+    }
+
+    /// Announce a tracked transfer leg.
+    fn announceTransfer(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        entry: *const DispatchRequest,
+        direction: SyncDirection,
+        mode: SyncMode,
+        exclude: []const []const u8,
+    ) !void {
+        const job_id = entry.dispatch_id;
 
         self.emitSyncEvent(
             entry.task_id,
             job_id,
-            spec.mode,
+            mode,
             direction,
             .started,
             0,
@@ -1217,17 +1333,17 @@ pub const RemoteManager = struct {
         );
 
         log.debug(
-            "Workspace sync {x} begin: task='{s}' job='{s}' root='{s}' mode={s} direction={s}",
-            .{ job_id, entry.task_id, entry.job_name, spec.root, @tagName(spec.mode), @tagName(direction) },
+            "Workspace sync {x} begin: task='{s}' job='{s}' mode={s} direction={s}",
+            .{ job_id, entry.task_id, entry.job_name, @tagName(mode), @tagName(direction) },
         );
 
         const begin = try protocol.serialize(self.gpa, .{ .sync_begin = .{
             .job_id = job_id,
             .task_id = entry.task_id,
             .job_name = entry.job_name,
-            .mode = spec.mode,
+            .mode = mode,
             .direction = direction,
-            .exclude = .fromSlice(spec.exclude),
+            .exclude = .fromSlice(exclude),
         } });
         errdefer self.gpa.free(begin);
         try self.sendMessageOwned(agent, begin);
@@ -1252,12 +1368,12 @@ pub const RemoteManager = struct {
         }
     }
 
-    /// Start the post-job pull transfer of a finished job.
+    /// Start the post-job workspace pull of a finished job.
     fn startSyncPull(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
         const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        std.debug.assert(entry.currentPhase() == .workspace_pull);
         const spec = entry.sync orelse return;
 
-        entry.pulling = true;
         _ = self.trackSyncTransfer(agent, entry, .pull) catch |err| {
             log.warn(
                 "Workspace pull for job '{s}' ({x}) failed to start: {s}",
@@ -1275,14 +1391,31 @@ pub const RemoteManager = struct {
                 null,
                 0,
             );
-            if (self.dispatched_jobs.fetchRemove(job_id)) |kv|
-                kv.value.deinit(self.gpa);
+            if (self.dispatched_jobs.fetchRemove(job_id)) |kv| {
+                var req = kv.value;
+                self.dropDispatchEntry(&req);
+            }
             // Tell the agent to not expect a pull
-            self.sendCancelJob(agent, job_id);
+            self.sendReleaseJob(agent, job_id);
             return;
         };
         self.announceSyncTransfer(agent, entry, .pull) catch |err|
             return self.failSyncedDispatchErr(job_id, "failed to start the workspace transfer", err);
+    }
+
+    /// Release a finished job whose post-job phases all completed.
+    fn finishPostJob(self: *RemoteManager, agent: ?*AgentHandle, job_id: u64) void {
+        const kv = self.dispatched_jobs.fetchRemove(job_id) orelse return;
+        var req = kv.value;
+        const target = agent orelse blk: {
+            const fd = req.agent_fd orelse {
+                self.dropDispatchEntry(&req);
+                return;
+            };
+            break :blk self.agents.getPtr(fd);
+        };
+        if (target) |a| self.sendReleaseJob(a, job_id);
+        self.dropDispatchEntry(&req);
     }
 
     /// Emit one sync progress event.
@@ -1317,21 +1450,35 @@ pub const RemoteManager = struct {
     /// Emit the terminal sync progress event of an in-flight transfer.
     fn emitSyncTerminal(
         self: *RemoteManager,
-        job_id: u64,
         st: *const sync.Transfer,
         phase: SyncPhase,
     ) void {
-        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        if (st.state) |state| {
+            const label: *SyncLabel = @ptrCast(@alignCast(state));
+            const p = st.progress();
+            self.emitSyncEvent(
+                label.task_id,
+                st.id,
+                label.mode,
+                label.direction,
+                phase,
+                p.files,
+                p.bytes,
+                p.files_total,
+                p.bytes_total,
+                p.elapsed_ms,
+            );
+            return;
+        }
+        // Transfers created outside the tracking path carry no label.
+        const entry = self.dispatched_jobs.getPtr(st.id) orelse return;
         const spec = entry.sync orelse return;
-        const direction: SyncDirection = if (entry.pulling)
-            .pull
-        else if (spec.direction == .both) .push else spec.direction;
         const p = st.progress();
         self.emitSyncEvent(
             entry.task_id,
-            job_id,
+            st.id,
             spec.mode,
-            direction,
+            .pull,
             phase,
             p.files,
             p.bytes,
@@ -1402,6 +1549,21 @@ pub const RemoteManager = struct {
         }
     }
 
+    /// Resolve post-job legs whose close acknowledgment timed out.
+    fn reapClosingJobs(self: *RemoteManager) void {
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        while (true) {
+            var it = self.dispatched_jobs.iterator();
+            const job_id = blk: while (it.next()) |entry| {
+                if (!entry.value_ptr.awaiting_close) continue;
+                if (now_ms < entry.value_ptr.close_started_ms + CLOSE_ACK_TIMEOUT_MS) continue;
+                break :blk entry.key_ptr.*;
+            } else return;
+            log.warn("Timed out waiting for the close acknowledgment of job {x}", .{job_id});
+            self.failSyncedDispatchErr(job_id, "timed out waiting for the leg close acknowledgment", null);
+        }
+    }
+
     /// Fail a dispatch whose workspace transfer did not complete.
     fn failSyncedDispatch(self: *RemoteManager, job_id: u64, message: []const u8) void {
         self.failSyncedDispatchErr(job_id, message, null);
@@ -1417,11 +1579,10 @@ pub const RemoteManager = struct {
     ) void {
         if (self.takeSync(job_id)) |st| {
             defer st.deinit(self.gpa);
-            self.emitSyncTerminal(job_id, st, .failed);
+            self.emitSyncTerminal(st, .failed);
         }
         const kv = self.dispatched_jobs.fetchRemove(job_id) orelse return;
         var req = kv.value;
-        defer req.deinit(self.gpa);
         if (err) |e| {
             log.warn("Workspace sync failed for job '{s}' ({x}): {s} ({s})", .{
                 req.job_name,
@@ -1437,10 +1598,12 @@ pub const RemoteManager = struct {
             });
         }
         // Tell the agent to tear the job as well
-        if (self.findAgent(req.agent)) |agent| self.sendCancelJob(agent, job_id);
+        if (self.findAgent(req.agent)) |agent| self.sendReleaseJob(agent, job_id);
 
-        // A pull runs post-job
-        if (req.pulling) return;
+        if (req.currentPhase() != .none or req.awaiting_close) {
+            return self.dropDispatchEntry(&req);
+        }
+        defer req.deinit(self.gpa);
 
         const event = self.makeJobFinishedEvent(
             req.task_id,
@@ -1458,7 +1621,9 @@ pub const RemoteManager = struct {
 
     /// Push a command to cancel a job from running.
     pub fn cancelJob(self: *RemoteManager, job_id: u64) !void {
-        self.commands.append(self.gpa, .{ .cancel = .{ .job_id = job_id } }) catch |err| switch (err) {
+        self.commands.append(self.gpa, .{
+            .cancel = .{ .job_id = job_id },
+        }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Closed => {},
         };
@@ -1469,19 +1634,13 @@ pub const RemoteManager = struct {
     fn cancelJobNow(self: *RemoteManager, job_id: u64) !void {
         if (self.takeSync(job_id)) |st| {
             defer st.deinit(self.gpa);
-            self.emitSyncTerminal(job_id, st, .failed);
+            self.emitSyncTerminal(st, .failed);
         }
         if (self.dispatched_jobs.fetchRemove(job_id)) |kv| {
             var req = kv.value;
-            defer req.deinit(self.gpa);
-            const agent = self.findAgent(req.agent) orelse return;
-            const msg: protocol.CancelJobMsg = .{ .job_id = req.dispatch_id };
-            const payload = try protocol.serialize(self.gpa, .{
-                .cancel_job = msg,
-            });
-            errdefer self.gpa.free(payload);
-            try self.sendMessageOwned(agent, payload);
-            return;
+            const agent = self.findAgent(req.agent);
+            self.dropDispatchEntry(&req);
+            if (agent) |a| self.sendReleaseJob(a, job_id);
         }
         // Cancel queued requests that were not dispatched yet
         var it = self.dispatch_queue.iterator();
@@ -1623,6 +1782,11 @@ pub const RemoteManager = struct {
         self.emitEvent(event) catch {};
     }
 
+    /// Free a removed dispatch entry.
+    fn dropDispatchEntry(self: *RemoteManager, req: *DispatchRequest) void {
+        req.deinit(self.gpa);
+    }
+
     fn failJobsForAgent(self: *RemoteManager, fd: std.Io.net.Socket.Handle) void {
         // Fail the agent's in-flight transfers, stopping their producers
         while (true) {
@@ -1635,7 +1799,7 @@ pub const RemoteManager = struct {
             const job_id = sync_id orelse break;
             if (self.takeSync(job_id)) |st| {
                 defer st.deinit(self.gpa);
-                self.emitSyncTerminal(job_id, st, .failed);
+                self.emitSyncTerminal(st, .failed);
             }
         }
         // Fail jobs
@@ -1646,15 +1810,16 @@ pub const RemoteManager = struct {
                 if (job_fd != fd) continue;
                 break :blk entry.key_ptr.*;
             } else break;
-            const req = self.dispatched_jobs.fetchRemove(job_id) orelse continue;
-            if (req.value.pulling) {
-                req.value.deinit(self.gpa);
+            const kv = self.dispatched_jobs.fetchRemove(job_id) orelse continue;
+            var req = kv.value;
+            if (req.currentPhase() != .none or req.awaiting_close) {
+                self.dropDispatchEntry(&req);
                 continue;
             }
-            if (req.value.sync != null and req.value.run_job_payload != null) {
-                self.failInterruptedSync(req.value);
+            if (req.sync != null and req.run_job_payload != null) {
+                self.failInterruptedSync(req);
             } else {
-                self.failDisconnectedJob(req.value);
+                self.failDisconnectedJob(req);
             }
         }
     }
@@ -1951,7 +2116,7 @@ test "pull_disconnect_reports_only_the_sync_terminal" {
 
     const st = try testPullTransfer(io, gpa, writer, dest_root, 7);
     try manager.syncs.put(manager.gpa, 7, st);
-    try manager.dispatched_jobs.put(manager.gpa, 7, .{
+    var req: DispatchRequest = .{
         .dispatch_id = 7,
         .task_id = try manager.gpa.dupe(u8, "pull-task"),
         .job_name = try manager.gpa.dupe(u8, "build"),
@@ -1962,9 +2127,11 @@ test "pull_disconnect_reports_only_the_sync_terminal" {
             .direction = .pull,
         },
         .agent_fd = fdHandle(1),
-        // The job finished and its result was emitted before the pull
-        .pulling = true,
-    });
+    };
+    // The job finished and its result was emitted before the pull
+    req.pushPhase(.workspace_pull);
+    _ = req.nextPhase();
+    try manager.dispatched_jobs.put(manager.gpa, 7, req);
 
     manager.failJobsForAgent(fdHandle(1));
     try expect(manager.syncs.count() == 0);
