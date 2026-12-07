@@ -3,6 +3,7 @@
 const std = @import("std");
 const protocol = @import("../protocol.zig");
 const frames = @import("frame.zig");
+const paths = @import("../../paths.zig");
 const wpaths = @import("../workspace.zig");
 const glob = @import("../glob.zig");
 const fs = @import("fs.zig");
@@ -264,7 +265,7 @@ pub fn receiveManifest(self: *Receiver, page: frames.Page) void {
 
     var it = page.entries.iterator();
     while (it.next()) |entry| {
-        wpaths.validateRelPath(entry.path) catch {
+        paths.validateRelPath(entry.path) catch {
             return self.markFailed(
                 "manifest declares invalid path '{s}'",
                 .{entry.path},
@@ -417,7 +418,7 @@ fn deleteUndeclared(self: *Receiver) void {
             return;
         } orelse return;
         if (entry.kind != .file) continue;
-        const wire = wpaths.toWireRelPath(self.gpa, entry.path) catch continue;
+        const wire = paths.toWireRelPath(self.gpa, entry.path) catch continue;
         defer self.gpa.free(wire);
         if (glob.matchAny(self.exclude, wire)) continue;
         if (self.tracked.contains(wire)) continue;
@@ -525,7 +526,7 @@ test "receiver_writes_and_commits" {
     try expect(recv.files == 1);
     try expect(recv.bytes == 11);
 
-    const path = try wpaths.nativeRelPath(gpa, recv.rootDir(), file_path);
+    const path = try paths.nativeRelPath(gpa, recv.rootDir(), file_path);
     defer gpa.free(path);
     const content = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(content);
@@ -565,7 +566,7 @@ test "receiver_empty_file" {
     try expect(!recv.failed);
     try expect(recv.commit());
 
-    const path = try wpaths.nativeRelPath(gpa, recv.rootDir(), "empty.txt");
+    const path = try paths.nativeRelPath(gpa, recv.rootDir(), "empty.txt");
     defer gpa.free(path);
     const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
     try expect(stat.size == 0);
@@ -998,7 +999,7 @@ test "receiver_persistent_delete_pass" {
     }.check;
     const wsPath = struct {
         fn get(g: std.mem.Allocator, root: []const u8, rel: []const u8) ![]u8 {
-            return wpaths.nativeRelPath(g, root, rel);
+            return paths.nativeRelPath(g, root, rel);
         }
     }.get;
 
@@ -1065,13 +1066,13 @@ test "receiver_pull_collects_and_keeps_unrelated_files" {
     try expect(recv.commit());
 
     // The unrelated file survived the commit and the output landed
-    const local_path = try wpaths.nativeRelPath(gpa, recv.rootDir(), "local.txt");
+    const local_path = try paths.nativeRelPath(gpa, recv.rootDir(), "local.txt");
     defer gpa.free(local_path);
     const local = try std.Io.Dir.cwd().readFileAlloc(io, local_path, gpa, .unlimited);
     defer gpa.free(local);
     try expectEqualStrings("mine", local);
 
-    const out_path = try wpaths.nativeRelPath(gpa, recv.rootDir(), "out.txt");
+    const out_path = try paths.nativeRelPath(gpa, recv.rootDir(), "out.txt");
     defer gpa.free(out_path);
     const out = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
     defer gpa.free(out);

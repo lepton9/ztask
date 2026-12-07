@@ -37,7 +37,7 @@ fn wake(_: *anyopaque) void {}
 
 const testutil = @import("../../testing/utils.zig");
 const TestEnv = testutil.TestEnv;
-const wpaths = @import("../workspace.zig");
+const paths = @import("../../paths.zig");
 const fs = @import("fs.zig");
 const Receiver = @import("Receiver.zig");
 const Sender = @import("Sender.zig");
@@ -120,7 +120,7 @@ test "transfer_loopback_stream" {
     try expect(st.roles.sender.?.files == 1);
     try expect(st.roles.receiver.?.files == 1);
 
-    const out = try wpaths.nativeRelPath(gpa, st.receiver().?.rootDir(), "a.txt");
+    const out = try paths.nativeRelPath(gpa, st.receiver().?.rootDir(), "a.txt");
     defer gpa.free(out);
     const content = try std.Io.Dir.cwd().readFileAlloc(io, out, gpa, .unlimited);
     defer gpa.free(content);
@@ -175,14 +175,14 @@ test "transfer_loopback_requests_only_serves_wanted" {
     try expect(host.committed);
     try expect(st.roles.sender.?.files == 1);
 
-    const out = try wpaths.nativeRelPath(gpa, st.receiver().?.rootDir(), "out.txt");
+    const out = try paths.nativeRelPath(gpa, st.receiver().?.rootDir(), "out.txt");
     defer gpa.free(out);
     const content = try std.Io.Dir.cwd().readFileAlloc(io, out, gpa, .unlimited);
     defer gpa.free(content);
     try expectEqualStrings("output", content);
 
     // The unrelated file survived the commit
-    const local_path = try wpaths.nativeRelPath(gpa, st.receiver().?.rootDir(), "local.txt");
+    const local_path = try paths.nativeRelPath(gpa, st.receiver().?.rootDir(), "local.txt");
     defer gpa.free(local_path);
     const local_content = try std.Io.Dir.cwd().readFileAlloc(io, local_path, gpa, .unlimited);
     defer gpa.free(local_content);

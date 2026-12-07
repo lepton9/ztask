@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const protocol = @import("../protocol.zig");
+const paths = @import("../../paths.zig");
 const workspace = @import("../workspace.zig");
 const glob = @import("../glob.zig");
 const fs = @import("fs.zig");
@@ -205,7 +206,7 @@ pub fn collectManifest(self: *Source) !void {
 fn nextManifestEntry(self: *Source) !?protocol.ManifestEntry {
     const entry = try self.nextEntry() orelse return null;
 
-    const rel = try workspace.toWireRelPath(self.gpa, entry.path);
+    const rel = try paths.toWireRelPath(self.gpa, entry.path);
     errdefer self.gpa.free(rel);
     const stat = try self.directory.statFile(rel);
 
@@ -220,7 +221,7 @@ fn nextManifestEntry(self: *Source) !?protocol.ManifestEntry {
 /// Open `entry_path` for reading and record its manifest entry.
 fn openFile(self: *Source, entry_path: []const u8) !void {
     std.debug.assert(self.open == null);
-    const rel = try workspace.toWireRelPath(self.gpa, entry_path);
+    const rel = try paths.toWireRelPath(self.gpa, entry_path);
     errdefer self.gpa.free(rel);
     var file = try self.directory.openRead(rel);
     errdefer file.deinit();

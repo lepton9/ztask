@@ -453,7 +453,7 @@ test "remote_job_addr" {
 }
 
 const waitRemoved = testutil.waitRemoved;
-const expectWorkspaceFile = testutil.expectWorkspaceFile;
+const expectFileStat = testutil.expectFileStat;
 
 /// Content of manifest entry `i` in the multi-page diff test.
 fn pageEntryContent(i: usize, buf: *[64]u8) []const u8 {
@@ -650,7 +650,7 @@ test "remote_sync_persistent_agent_transfer" {
     try conn.expectJobFinish(job_id, true);
 
     // The workspace root is reused
-    try expectWorkspaceFile(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
+    try expectFileStat(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
 
     // Job-created files that the manager does not declare. `stale.txt`
     // must be deleted by the second transfer's commit.
@@ -678,12 +678,12 @@ test "remote_sync_persistent_agent_transfer" {
 
     // a.txt was not re-transferred, the undeclared file was deleted and
     // the excluded tree survived.
-    try expectWorkspaceFile(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
+    try expectFileStat(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
     try testutil.expectPathMissing(io, stale_path);
     const dep_content = try std.Io.Dir.cwd().readFileAlloc(io, dep_path, gpa, .unlimited);
     defer gpa.free(dep_content);
     try expectEqualStrings("", dep_content);
-    try expectWorkspaceFile(io, gpa, ws_root, "new.txt", "data", declared_mtime + 1);
+    try expectFileStat(io, gpa, ws_root, "new.txt", "data", declared_mtime + 1);
 }
 
 test "remote_sync_persistent_abort_recovers_on_next_run" {
@@ -762,8 +762,8 @@ test "remote_sync_persistent_abort_recovers_on_next_run" {
     try conn2.expectSyncAck(job_id2, true);
 
     // The committed transfer applied the declared mtimes.
-    try expectWorkspaceFile(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
-    try expectWorkspaceFile(io, gpa, ws_root, "b.txt", "abc", declared_mtime);
+    try expectFileStat(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
+    try expectFileStat(io, gpa, ws_root, "b.txt", "abc", declared_mtime);
 }
 
 test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
@@ -833,7 +833,7 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
         waited += 1;
         try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
     }
-    try testutil.expectWorkspaceFile(io, gpa, ws_root, "out.txt", "output", declared_mtime);
+    try testutil.expectFileStat(io, gpa, ws_root, "out.txt", "output", declared_mtime);
 
     // The reconnect is clean: a fresh pull over the new connection
     // serves the file again and the manager settles it with sync_end.
@@ -969,7 +969,7 @@ test "remote_sync_ephemeral_pull_lifecycle" {
 
     const staging1 = try env.stagingPath(task_id, job_name, 601);
     defer gpa.free(staging1);
-    try conn.send(.{ .cancel_job = .{ .job_id = 601 } });
+    try conn.send(.{ .release_job = .{ .job_id = 601 } });
     try testutil.waitRemoved(io, staging1);
 
     // A failed run is never retained: its staging dies with the result
@@ -1079,9 +1079,9 @@ test "remote_sync_persistent_multi_page_diff" {
 
     // A stat-matched file was left untouched, received files carry the
     // declared content and mtime.
-    try expectWorkspaceFile(io, gpa, ws_root, paths[0], pageEntryContent(0, &content_buf), declared_mtime);
-    try expectWorkspaceFile(io, gpa, ws_root, paths[1], pageEntryContent(1, &content_buf), declared_mtime + 1);
-    try expectWorkspaceFile(
+    try expectFileStat(io, gpa, ws_root, paths[0], pageEntryContent(0, &content_buf), declared_mtime);
+    try expectFileStat(io, gpa, ws_root, paths[1], pageEntryContent(1, &content_buf), declared_mtime + 1);
+    try expectFileStat(
         io,
         gpa,
         ws_root,

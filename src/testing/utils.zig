@@ -148,10 +148,11 @@ pub fn createRunHistory(
 pub fn writeFileInDir(
     io: std.Io,
     dir: std.Io.Dir,
-    name: []const u8,
+    path: []const u8,
     content: []const u8,
 ) !void {
-    const file = try dir.createFile(io, name, .{});
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+    var file = try dir.createFile(io, path, .{ .truncate = true });
     defer file.close(io);
     var wbuf: [64]u8 = undefined;
     var w = file.writer(io, &wbuf);
@@ -189,8 +190,23 @@ pub fn waitRemoved(io: std.Io, path: []const u8) !void {
     }
 }
 
+/// Require the stored file `rel` under `dest` to carry `content`.
+pub fn expectFile(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    rel: []const u8,
+    content: []const u8,
+) !void {
+    const full = try std.fs.path.join(gpa, &.{ root, rel });
+    defer gpa.free(full);
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .unlimited);
+    defer gpa.free(got);
+    try expectEqualStrings(content, got);
+}
+
 /// Assert a workspace file carries `content` and the `mtime` stamp.
-pub fn expectWorkspaceFile(
+pub fn expectFileStat(
     io: std.Io,
     gpa: std.mem.Allocator,
     root: []const u8,
