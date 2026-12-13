@@ -66,6 +66,14 @@ pub const RemoteAgent = struct {
     incoming_frames: MutexQueue(protocol.OwnedMsg),
     /// Worker threads pumping the connection.
     workers: ?*Connection.Workers = null,
+
+    /// Future for an in-progress connect attempt, if any.
+    connect_future: ?std.Io.Future(void) = null,
+    /// Set when the in-flight connect attempt ends or the agent is stopped.
+    connect_event: std.Io.Event = .unset,
+    /// Guards `connect_future` and orders `connect_event` resets.
+    connect_mutex: std.Io.Mutex = .init,
+
     /// Serializes teardown.
     stop_mutex: std.Io.Mutex = .init,
     /// Filesystem layout for sync workspaces.
@@ -192,12 +200,6 @@ pub const RemoteAgent = struct {
         self.stopWorkers();
     }
 
-    /// Stop the agent
-    pub fn stop(self: *RemoteAgent) void {
-        self.running.store(false, .seq_cst);
-        self.connection.shutdown();
-    }
-
     /// Check if the agent has no work.
     pub fn isIdle(self: *RemoteAgent) bool {
         return self.active_runners.count() == 0 and
@@ -207,7 +209,8 @@ pub const RemoteAgent = struct {
             self.syncs.count() == 0;
     }
 
-    /// Try to connect to the server at the address
+    /// Establish a connection to the server at the given address.
+    /// Sets up workers and sends the registration message.
     pub fn connect(self: *RemoteAgent, addr: std.Io.net.IpAddress) !void {
         self.stopWorkers();
         try self.connection.connect(addr);
@@ -226,32 +229,97 @@ pub const RemoteAgent = struct {
         try self.register();
     }
 
-    /// Try connecting until success
+    /// Try connecting to the address, retrying until success or stopped.
     pub fn connectUntil(self: *RemoteAgent, addr: std.Io.net.IpAddress) void {
+        var addr_buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&addr_buf);
+        addr.format(&w) catch log.warn("Failed to format IP address", .{});
+
         while (true) {
-            if (!self.running.load(.seq_cst)) break;
-            switch (addr) {
-                .ip4 => |a4| self.writeStatus(
-                    "Connecting to {d}.{d}.{d}.{d}:{d}\n",
-                    .{ a4.bytes[0], a4.bytes[1], a4.bytes[2], a4.bytes[3], a4.port },
-                ),
-                else => self.writeStatus("Connecting to remote server\n", .{}),
-            }
-            self.connect(addr) catch |err| switch (err) {
-                error.AlreadyConnected => break,
-                else => {
-                    log.warn("Failed to connect to remote server: {s}", .{@errorName(err)});
-                    std.Io.sleep(self.io, std.Io.Duration.fromSeconds(1), .awake) catch {};
-                    continue;
-                },
+            if (!self.running.load(.seq_cst)) return;
+            self.writeStatus("Connecting to {s}\n", .{w.buffered()});
+
+            self.connect_mutex.lockUncancelable(self.io);
+            self.connect_event.reset();
+
+            const future = self.io.async(
+                struct {
+                    fn f(ra: *RemoteAgent, a: std.Io.net.IpAddress) void {
+                        defer ra.connect_event.set(ra.io);
+                        ra.connect(a) catch |err| {
+                            if (err == error.Canceled) return;
+                            log.warn("Failed to connect to remote server: {s}", .{@errorName(err)});
+                        };
+                    }
+                }.f,
+                .{ self, addr },
+            );
+            self.connect_future = future;
+            self.connect_mutex.unlock(self.io);
+
+            // Wait for the attempt to end or the agent to be stopped
+            self.connect_event.waitUncancelable(self.io);
+
+            self.connect_mutex.lockUncancelable(self.io);
+            var claimed = self.connect_future;
+            self.connect_future = null;
+            const running = self.running.load(.seq_cst);
+            self.connect_mutex.unlock(self.io);
+
+            if (claimed) |*f| if (running) {
+                // Event was set by the attempt
+                _ = f.await(self.io);
+            } else {
+                // The agent was stopped
+                _ = f.cancel(self.io);
+                return;
             };
-            break;
+
+            if (!self.connection.isClosed()) break;
+
+            // Connect attempt failed
+            self.connect_event.reset();
+            if (!self.running.load(.seq_cst)) return;
+            self.connect_event.waitTimeout(self.io, .{ .duration = .{
+                .raw = .fromSeconds(1),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Canceled => return,
+                error.Timeout => {},
+            };
         }
     }
 
-    /// Try connecting until success
+    /// Try connecting to the address the connection was previously established to.
     fn tryReconnect(self: *RemoteAgent) void {
+        self.connect_mutex.lockUncancelable(self.io);
+        const in_progress = self.connect_future != null;
+        self.connect_mutex.unlock(self.io);
+        if (in_progress) return;
+
         self.connectUntil(self.connection.conn.address);
+    }
+
+    /// Stop the agent.
+    pub fn stop(self: *RemoteAgent) void {
+        self.running.store(false, .seq_cst);
+
+        // Cancel an in-flight connect attempt.
+        outer: {
+            self.connect_mutex.lockUncancelable(self.io);
+            var future = self.connect_future orelse {
+                self.connect_mutex.unlock(self.io);
+                break :outer;
+            };
+            self.connect_future = null;
+            self.connect_mutex.unlock(self.io);
+            _ = future.cancel(self.io);
+        }
+
+        // Wake `connectUntil` if it's waiting on the attempt.
+        self.connect_event.set(self.io);
+
+        self.connection.shutdown();
     }
 
     /// Listen for incoming messages
