@@ -2087,35 +2087,6 @@ test "manager_last_finished_run" {
     try expect(tasks_final[0].last_run.?.status == .success);
 }
 
-test "examples" {
-    var env: TestEnv = try .init();
-    defer env.deinit();
-    const io = env.io;
-    const gpa = env.gpa;
-    const cwd = std.Io.Dir.cwd();
-
-    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
-        .data_dir = env.data_dir,
-    });
-    defer task_manager.deinit();
-
-    const examples_dir = "examples";
-    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
-    defer dir.close(io);
-
-    var it = dir.iterate();
-
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const task_path = try std.fs.path.join(gpa, &.{
-            examples_dir,
-            entry.name,
-        });
-        defer gpa.free(task_path);
-
-        _ = try task_manager.loadOrCreateWithPath(task_path, null);
-    }
-}
 /// Check that a scheduler is registered for a watched path with the given
 /// scope.
 fn expectWatchRegistration(
@@ -2612,5 +2583,35 @@ test "remote_agent_disconnect_stress" {
         }
         // Close the connection while agent is reading and writing
         conn.close();
+    }
+}
+
+test "examples" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+    const cwd = std.Io.Dir.cwd();
+
+    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
+        .data_dir = env.data_dir,
+    });
+    defer task_manager.deinit();
+
+    const examples_dir = "examples";
+    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var it = dir.iterate();
+
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        const task_path = try std.fs.path.join(gpa, &.{
+            examples_dir,
+            entry.name,
+        });
+        defer gpa.free(task_path);
+
+        _ = try task_manager.loadOrCreateWithPath(task_path, null);
     }
 }
