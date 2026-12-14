@@ -11,8 +11,9 @@ const targets: []const std.Target.Query = &.{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const version = buildVersion(b);
 
-    const exe = setupExe(b, target, optimize);
+    const exe = setupExe(b, target, optimize, version);
     b.installArtifact(exe);
 
     const tests = setupTests(b, target, optimize);
@@ -32,12 +33,12 @@ pub fn build(b: *std.Build) void {
 
     // CI
     const ci_step = b.step("ci", "Build for all platforms and run tests");
-    setupCi(b, ci_step);
+    setupCi(b, ci_step, version);
     ci_step.dependOn(test_step);
 
     // Release
     const release_step = b.step("release", "Create release builds");
-    setupRelease(b, release_step);
+    setupRelease(b, release_step, version);
 
     // Check step
     const check_step = b.step("check", "Check for compilation errors");
@@ -49,8 +50,8 @@ fn setupExe(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    version: []const u8,
 ) *std.Build.Step.Compile {
-    const version = buildVersion(b);
     const options = b.addOptions();
     options.addOption([]const u8, "PROGRAM_NAME", @tagName(zon.name));
 
@@ -122,26 +123,27 @@ fn setupTests(
     return tests;
 }
 
-fn setupCi(b: *std.Build, step: *std.Build.Step) void {
+fn setupCi(b: *std.Build, step: *std.Build.Step, version: []const u8) void {
     for (targets) |t| {
         const target = b.resolveTargetQuery(t);
         const optimize: std.builtin.OptimizeMode = .Debug;
-        const exe = setupExe(b, target, optimize);
+        const exe = setupExe(b, target, optimize, version);
         const tests = setupTests(b, target, optimize);
         step.dependOn(&exe.step);
         step.dependOn(&tests.step);
     }
 }
 
-fn setupRelease(b: *std.Build, step: *std.Build.Step) void {
+fn setupRelease(b: *std.Build, step: *std.Build.Step, version: []const u8) void {
     for (targets) |t| {
         const target = b.resolveTargetQuery(t);
         const optimize: std.builtin.OptimizeMode = .ReleaseFast;
-        const exe = setupExe(b, target, optimize);
+        const exe = setupExe(b, target, optimize, version);
 
         switch (t.os_tag.?) {
             .windows, .macos => {
-                const archive_name = b.fmt("{s}.zip", .{
+                const archive_name = b.fmt("ztask-{s}-{s}.zip", .{
+                    version,
                     t.zigTriple(b.allocator) catch unreachable,
                 });
 
@@ -157,7 +159,8 @@ fn setupRelease(b: *std.Build, step: *std.Build.Step) void {
                 ).step);
             },
             else => {
-                const archive_name = b.fmt("{s}.tar.xz", .{
+                const archive_name = b.fmt("ztask-{s}-{s}.tar.xz", .{
+                    version,
                     t.zigTriple(b.allocator) catch unreachable,
                 });
 
