@@ -346,6 +346,8 @@ pub const RemoteAgent = struct {
     fn reapDeadWorkers(self: *RemoteAgent) void {
         const workers = self.workers orelse return;
         if (!workers.isDead()) return;
+        // Defer the teardown until the inbox is fully dispatched.
+        if (!self.incoming_frames.empty()) return;
         self.stopWorkers();
         self.connection.close();
     }

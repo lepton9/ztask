@@ -717,7 +717,7 @@ test "remote_sync_persistent_abort_recovers_on_next_run" {
 
         try conn.expectFileReqs(job_id, &.{ "a.txt", "b.txt" });
 
-        // a.txt is served fully and published; b.txt only receives one
+        // a.txt is served fully and published, b.txt only receives one
         // chunk, leaving its atomic-write temp behind.
         try conn.sendFile(job_id, "a.txt", "hi");
         try conn.send(.{ .file_chunk = .{
@@ -727,7 +727,7 @@ test "remote_sync_persistent_abort_recovers_on_next_run" {
             .data = "par",
         } });
 
-        // Drop the connection mid-transfer
+        // Drop the connection mid-transfer.
         conn.close();
     }
 
