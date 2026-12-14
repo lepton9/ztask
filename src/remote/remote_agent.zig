@@ -567,6 +567,11 @@ pub const RemoteAgent = struct {
         };
         st.pushRequest(msg.path) catch |err| switch (err) {
             error.Closed => {},
+            error.TooManyRequests => {
+                log.warn("Sync {x} exceeded the file request limit", .{msg.job_id});
+                self.sendSyncAck(msg.job_id, false, "too many file requests");
+                self.shutdownSync(msg.job_id);
+            },
             error.OutOfMemory => {
                 log.warn("Failed to queue a file request for sync {x}: {s}", .{
                     msg.job_id, @errorName(err),

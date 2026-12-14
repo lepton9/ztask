@@ -150,7 +150,15 @@ fn nextEntry(self: *Source) !?std.Io.Dir.Walker.Entry {
             // TODO: handle sym_link?
             continue;
         }
-        if (glob.matchAny(self.exclude, entry.path)) continue;
+
+        // Compare against `/` separated globs
+        if (comptime std.fs.path.sep == '/') {
+            if (glob.matchAny(self.exclude, entry.path)) continue;
+            return entry;
+        }
+        const wire = try paths.toWireRelPath(self.gpa, entry.path);
+        defer self.gpa.free(wire);
+        if (glob.matchAny(self.exclude, wire)) continue;
         return entry;
     }
 }

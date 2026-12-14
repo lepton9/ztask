@@ -1514,6 +1514,12 @@ test "remote_sync_pull_collects_job_outputs" {
     defer gpa.free(out_again);
     try expectEqualStrings("world", out_again);
 
+    var waited: usize = 0;
+    while (!agent.isIdle()) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
     agent.stop();
     agent_thread.join();
     try expect(agent.isIdle());

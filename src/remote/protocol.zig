@@ -31,6 +31,8 @@ pub const MANIFEST_ENTRY_FIXED_SIZE: usize = minSerializedLen(ManifestEntry);
 const MANIFEST_MSG_FIXED_SIZE: usize = 1 + minSerializedLen(ManifestMsg);
 /// Payload budget for one `manifest` page.
 pub const MANIFEST_PAGE_BUDGET: usize = MAX_FRAME_SIZE / 2;
+/// Upper bound on the entries one workspace manifest may declare.
+pub const MAX_MANIFEST_ENTRIES: u32 = 1_000_000;
 
 /// The wire content hash.
 pub const Hash = std.crypto.hash.sha2.Sha256;

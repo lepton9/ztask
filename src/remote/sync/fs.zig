@@ -331,7 +331,7 @@ pub const File = struct {
 fn applyPermissions(file: std.Io.File, io: std.Io, permissions: u32) !void {
     const Permissions = std.Io.File.Permissions;
     if (comptime Permissions.has_executable_bit) {
-        try file.setPermissions(io, @enumFromInt(permissions));
+        try file.setPermissions(io, @enumFromInt(permissions & 0o777));
     } else {
         const perms: Permissions = if (permissions & 0o111 != 0)
             .executable_file

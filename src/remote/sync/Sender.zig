@@ -63,11 +63,15 @@ pub fn init(
     exclude: []const []const u8,
 ) !Sender {
     const owned = try gpa.alloc([]u8, exclude.len);
+    var filled: usize = 0;
     errdefer {
-        for (owned) |pattern| gpa.free(pattern);
+        for (owned[0..filled]) |pattern| gpa.free(pattern);
         gpa.free(owned);
     }
-    for (exclude, 0..) |pattern, i| owned[i] = try gpa.dupe(u8, pattern);
+    for (exclude) |pattern| {
+        owned[filled] = try gpa.dupe(u8, pattern);
+        filled += 1;
+    }
 
     return .{
         .io = io,

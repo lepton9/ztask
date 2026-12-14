@@ -175,6 +175,8 @@ pub const DispatchRequest = struct {
     awaiting_close: bool = false,
     /// Awake-clock time the close wait started at.
     close_started_ms: i64 = 0,
+    /// Whether the job result event was already emitted.
+    result_emitted: bool = false,
 
     const PostJobPhase = enum { none, workspace_pull };
 
@@ -831,6 +833,30 @@ pub const RemoteManager = struct {
         msg: protocol.JobEndMsg,
     ) !void {
         const req = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!req.sentOver(agent.fd())) {
+            log.warn("Ignoring job_finish for job {x} from a different agent", .{msg.job_id});
+            return;
+        }
+
+        if (req.run_job_payload != null) {
+            log.warn(
+                "Ignoring job_finish for job {x} before the run was dispatched",
+                .{msg.job_id},
+            );
+            return self.failSyncedDispatchErr(
+                msg.job_id,
+                "job finished before the run was dispatched",
+                null,
+            );
+        }
+
+        // Ignore duplicate job finish results
+        if (req.result_emitted) {
+            log.debug("Ignoring duplicate job_finish for job {x}", .{msg.job_id});
+            return;
+        }
+        req.result_emitted = true;
+
         errdefer if (self.dispatched_jobs.fetchRemove(msg.job_id)) |kv| {
             var dropped = kv.value;
             self.dropDispatchEntry(&dropped);
@@ -904,6 +930,11 @@ pub const RemoteManager = struct {
         if (!entry.sentOver(agent.fd())) return;
         st.pushRequest(msg.path) catch |err| switch (err) {
             error.Closed => {}, // the transfer is being torn down
+            error.TooManyRequests => self.failSyncedDispatchErr(
+                msg.job_id,
+                "peer exceeded the file request limit",
+                error.TooManyRequests,
+            ),
             error.OutOfMemory => self.failSyncedDispatchErr(
                 msg.job_id,
                 "failed to queue the file request",
@@ -1147,6 +1178,7 @@ pub const RemoteManager = struct {
     /// Send the queued `run_job` payload of a dispatched job.
     fn sendRunJob(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
         const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        // Take ownership of the payload
         const payload = entry.run_job_payload orelse return;
         entry.run_job_payload = null;
         self.sendMessageOwned(agent, payload) catch |err| {
@@ -1203,6 +1235,8 @@ pub const RemoteManager = struct {
         serve: sync.Transfer.Serve,
     ) !*sync.Transfer {
         std.debug.assert(direction != .both);
+        const job_id = entry.dispatch_id;
+        if (self.syncs.contains(job_id)) return error.SyncAlreadyActive;
 
         var roles = roles_in;
         var consumed = false;
@@ -1213,7 +1247,6 @@ pub const RemoteManager = struct {
             }
         }
 
-        const job_id = entry.dispatch_id;
         const st = blk: {
             const wire_link = try sync.WireLink.init(
                 self.gpa,

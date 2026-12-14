@@ -13,6 +13,9 @@ pub const Transfer = @This();
 /// Default chunk payload quota of one producer pass.
 pub const DEFAULT_QUOTA_BYTES: usize = 32 * protocol.SYNC_CHUNK_SIZE;
 
+/// Maximum file requests one transfer serves.
+pub const MAX_REQUESTS: usize = protocol.MAX_MANIFEST_ENTRIES;
+
 pub const Roles = struct {
     /// Write inbound frames into a destination root. Driven by the
     /// host loop through `receive`.
@@ -119,6 +122,8 @@ roles: Roles,
 serve: Serve,
 /// Requested file paths queued for the sending role.
 inbox: ?queue.MutexQueue([]u8) = null,
+/// Total file requests accepted for the sending role.
+requests_total: usize = 0,
 
 /// Producer thread state of the sending role.
 producer: Producer = .{},
@@ -376,12 +381,16 @@ pub fn receive(self: *Transfer, frame: frames.Frame) void {
 }
 
 /// Queue a file request from the peer for the transfer's producer.
-pub fn pushRequest(self: *Transfer, path: []const u8) error{ Closed, OutOfMemory }!void {
-    self.touch();
+pub fn pushRequest(
+    self: *Transfer,
+    path: []const u8,
+) error{ Closed, TooManyRequests, OutOfMemory }!void {
     const inbox = if (self.inbox) |*q| q else return error.Closed;
+    if (self.requests_total >= MAX_REQUESTS) return error.TooManyRequests;
     const copy = try self.gpa.dupe(u8, path);
     errdefer self.gpa.free(copy);
     try inbox.append(self.gpa, copy);
+    self.requests_total += 1;
 }
 
 /// Drive a persistent receiving role: request the files the manifest

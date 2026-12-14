@@ -196,9 +196,15 @@ pub fn finishFile(self: *Receiver, path: []const u8, permissions: u32, hash: ?[]
                 .{ path, file.rel_path },
             );
         }
-    } else self.openFile(path) catch |err| {
-        return self.markFailed("cannot create '{s}': {s}", .{ path, @errorName(err) });
-    };
+    } else {
+        // Reject a repeated completion
+        if (self.tracked.get(path)) |tracked_file| if (tracked_file.received) {
+            return self.markFailed("file '{s}' was completed twice", .{path});
+        };
+        self.openFile(path) catch |err| {
+            return self.markFailed("cannot create '{s}': {s}", .{ path, @errorName(err) });
+        };
+    }
 
     if (self.open) |*file| {
         file.finish(permissions) catch |err| {
@@ -241,6 +247,7 @@ pub fn finishFile(self: *Receiver, path: []const u8, permissions: u32, hash: ?[]
             _ = self.tracked.remove(path);
             return self.markFailed("out of memory", .{});
         };
+        gop.value_ptr.* = .{};
     } else if (gop.value_ptr.received) {
         return self.markFailed("file '{s}' was completed twice", .{path});
     }
@@ -261,7 +268,13 @@ pub fn receiveManifest(self: *Receiver, page: frames.Page) void {
             "manifest pages disagree about the entry count ({d} vs {d})",
             .{ total, page.total_entries },
         );
-    } else self.manifest_total = page.total_entries;
+    } else {
+        if (page.total_entries > protocol.MAX_MANIFEST_ENTRIES) return self.markFailed(
+            "manifest declares {d} entries, above the {d} entry limit",
+            .{ page.total_entries, protocol.MAX_MANIFEST_ENTRIES },
+        );
+        self.manifest_total = page.total_entries;
+    }
 
     var it = page.entries.iterator();
     while (it.next()) |entry| {
@@ -279,6 +292,7 @@ pub fn receiveManifest(self: *Receiver, page: frames.Page) void {
                 _ = self.tracked.remove(entry.path);
                 return self.markFailed("out of memory", .{});
             };
+            gop.value_ptr.* = .{};
         } else if (gop.value_ptr.declared) {
             return self.markFailed("manifest declares '{s}' twice", .{entry.path});
         }
