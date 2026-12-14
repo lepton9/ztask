@@ -2,6 +2,8 @@ const std = @import("std");
 const tm = @import("../taskmanager.zig");
 const data = @import("../data.zig");
 const date = @import("../types/date.zig");
+const task_types = @import("../types/task.zig");
+const human = @import("../types/human.zig");
 const snap = @import("snapshot.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -29,6 +31,16 @@ const COLOR_CYAN: vaxis.Color = .{ .rgb = .{ 0, 255, 255 } };
 const StatusText = struct {
     text: []const u8 = "",
     color: vaxis.Color = .default,
+};
+
+/// Display state of one in-flight workspace transfer.
+const SyncTransferState = struct {
+    task_id: u64,
+    direction: task_types.SyncDirection,
+    files_done: usize,
+    bytes_done: u64,
+    files_total: ?usize,
+    bytes_total: ?u64,
 };
 
 /// Main TUI state
@@ -68,6 +80,8 @@ pub const Model = struct {
     /// A finished run whose id differs from the stored one is treated as
     /// unchecked.
     acked_runs: std.StringHashMapUnmanaged(u64) = .empty,
+    /// In-flight workspace transfers, keyed by dispatch id.
+    sync_progress: std.AutoHashMapUnmanaged(u64, SyncTransferState) = .empty,
     /// The run launched that the selected task view follows.
     follow_run: ?struct { task_id: []u8 } = null,
 
@@ -123,6 +137,7 @@ pub const Model = struct {
         var it = self.acked_runs.iterator();
         while (it.next()) |e| self.gpa.free(e.key_ptr.*);
         self.acked_runs.deinit(self.gpa);
+        self.sync_progress.deinit(self.gpa);
         self.arena_task.deinit();
         self.arena_task_next.deinit();
         self.arena_list.deinit();
@@ -352,6 +367,45 @@ pub const Model = struct {
                     @tagName(e.scope),
                     e.msg orelse @errorName(e.err),
                 });
+            },
+            // TODO: display for the task
+            .sync_progress => |e| switch (e.phase) {
+                .finished => {
+                    _ = self.sync_progress.remove(e.dispatch_id);
+                    var byte_buf: [32]u8 = undefined;
+                    var dur_buf: [16]u8 = undefined;
+                    try self.setInfo(
+                        "Sync finished: task {x}: {d} files, {s} ({s})",
+                        .{
+                            e.task_id,
+                            e.files_done,
+                            human.bytes(&byte_buf, e.bytes_done),
+                            human.duration(&dur_buf, e.duration_ms),
+                        },
+                    );
+                },
+                .failed => {
+                    _ = self.sync_progress.remove(e.dispatch_id);
+                    var dur_buf: [16]u8 = undefined;
+                    try self.setInfo(
+                        "Sync failed: task {x} ({s})",
+                        .{ e.task_id, human.duration(&dur_buf, e.duration_ms) },
+                    );
+                },
+                .started, .progress => {
+                    self.sync_progress.put(self.gpa, e.dispatch_id, .{
+                        .task_id = e.task_id,
+                        .direction = e.direction,
+                        .files_done = e.files_done,
+                        .bytes_done = e.bytes_done,
+                        .files_total = e.files_total,
+                        .bytes_total = e.bytes_total,
+                    }) catch {};
+                    if (e.phase == .started) try self.setInfo(
+                        "Sync started: task {x} ({s})",
+                        .{ e.task_id, @tagName(e.direction) },
+                    );
+                },
             },
             .wake => {},
         };
@@ -848,6 +902,18 @@ pub const Model = struct {
     }
 };
 
+/// Set a ListView's item count and clamp its cursor and scroll state to the
+/// new count.
+fn setListCount(list: *vxfw.ListView, count: usize) void {
+    list.item_count = @intCast(count);
+    list.cursor = @min(list.cursor, list.item_count.? -| 1);
+    if (count == 0) {
+        list.scroll = .{};
+    } else {
+        list.ensureScroll();
+    }
+}
+
 const TaskSplit = struct {
     model: *Model,
     tasks_models: std.ArrayList(TaskListItem),
@@ -875,8 +941,8 @@ const TaskSplit = struct {
                 } } },
             },
         };
-        task_split.selected_task_view.task_runs_list_view.item_count = 0;
-        task_split.task_list_view.item_count = 0;
+        setListCount(&task_split.selected_task_view.task_runs_list_view, 0);
+        setListCount(&task_split.task_list_view, 0);
         return task_split;
     }
 
@@ -1020,12 +1086,7 @@ const TaskSplit = struct {
             .task = &tasks_snap[i],
             .model = self.model,
         });
-        self.task_list_view.item_count = @intCast(self.tasks_models.items.len);
-        self.task_list_view.cursor = @min(
-            self.task_list_view.cursor,
-            self.task_list_view.item_count.? -| 1,
-        );
-        self.task_list_view.ensureScroll();
+        setListCount(&self.task_list_view, self.tasks_models.items.len);
     }
 
     /// Update selected task.
@@ -1429,7 +1490,7 @@ const TaskView = struct {
                 const task_h: u16 = @divFloor(max.height, 4);
                 if (self.display_job_log and selected_job != null) break :blk .{
                     .task = .{ .height = task_h },
-                    .job_log = .{ .height = max.height -| task_h -| 2, .selected = true },
+                    .job_log = .{ .height = max.height -| task_h, .selected = true },
                 };
                 break :blk .{ .task = .{ .height = max.height, .selected = true } };
             },
@@ -1487,8 +1548,9 @@ const TaskView = struct {
         // Display job log
         if (areas.job_log.selected) {
             const job = selected_job orelse unreachable;
-            const inner_w: u16 = max.width;
-            const inner_h: u16 = areas.job_log.height;
+            // The border takes 2 columns and 2 rows from the area
+            const inner_w: u16 = max.width -| 2;
+            const inner_h: u16 = areas.job_log.height -| 2;
 
             // Fetch logs
             const log_text = self.getJobLog(ctx.arena, job, .{
@@ -1897,7 +1959,9 @@ const TaskView = struct {
         self.selected_run_id = null;
         self.auto_pinned = false;
         self.task_runs_list_view.cursor = 0;
+        self.task_runs_list_view.scroll = .{};
         self.job_list.cursor = 0;
+        self.job_list.scroll = .{};
     }
 
     /// Set the data for the selected task
@@ -1911,8 +1975,8 @@ const TaskView = struct {
             .details = task_details.?,
         } else null;
 
-        self.job_list.item_count = 0;
-        self.task_runs_list_view.item_count = 0;
+        var runs_n: usize = 0;
+        var jobs_n: usize = 0;
 
         if (self.task) |task| {
             // Drop the selected run when it is no longer displayed
@@ -1923,28 +1987,17 @@ const TaskView = struct {
                     self.log_view_state = .{};
                 }
             }
-            const runs_n = task.details.past_runs.len;
-            self.task_runs_list_view.item_count = @intCast(runs_n);
+            runs_n = task.details.past_runs.len;
             if (task.details.selected_run) |selected_run| {
-                const jobs = selected_run.jobs;
-                self.job_list.item_count = @intCast(jobs.len);
+                jobs_n = selected_run.jobs.len;
             } else if (task.details.active_run) |active| {
-                const jobs = active.jobs;
-                self.job_list.item_count = @intCast(jobs.len);
+                jobs_n = active.jobs.len;
             }
         }
 
-        // Set list cursors in bounds
-        self.task_runs_list_view.cursor = @min(
-            self.task_runs_list_view.cursor,
-            self.task_runs_list_view.item_count.? -| 1,
-        );
-        self.job_list.cursor = @min(
-            self.job_list.cursor,
-            self.job_list.item_count.? -| 1,
-        );
-        self.task_runs_list_view.ensureScroll();
-        self.job_list.ensureScroll();
+        // Set list counts and clamp the cursors in bounds
+        setListCount(&self.task_runs_list_view, runs_n);
+        setListCount(&self.job_list, jobs_n);
     }
 
     /// Set selected run to null and reset job list
@@ -1952,13 +2005,12 @@ const TaskView = struct {
         if (self.selected_run_id == null) return;
         self.selected_run_id = null;
         self.auto_pinned = false;
-        self.job_list.item_count = 0;
-        const task = self.task orelse return;
-        if (task.details.active_run) |a| {
-            self.job_list.item_count = @intCast(a.jobs.len);
-            self.job_list.cursor = 0;
+        var jobs_n: usize = 0;
+        if (self.task) |task| {
+            if (task.details.active_run) |a| jobs_n = a.jobs.len;
         }
-        self.job_list.ensureScroll();
+        self.job_list.cursor = 0;
+        setListCount(&self.job_list, jobs_n);
     }
 
     /// Stop showing the selected run run.

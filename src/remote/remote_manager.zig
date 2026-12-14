@@ -1,17 +1,22 @@
 const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
 const protocol = @import("protocol.zig");
-const Connection = @import("Connection.zig");
+const sync = @import("sync.zig");
+const data = @import("../data.zig");
+const paths = @import("../paths.zig");
 
 const task = @import("../types/task.zig");
 const RemoteRunSpec = task.RemoteRunSpec;
+const SyncSpec = task.SyncSpec;
+const SyncMode = task.SyncMode;
+const SyncDirection = task.SyncDirection;
+const Connection = @import("Connection.zig");
 const Queue = @import("../types/queue.zig").Queue;
 const MutexQueue = @import("../types/queue.zig").MutexQueue;
 const Notify = @import("../types/queue.zig").Notify;
-const ResultQueue = localrunner.ResultQueue;
-const LogQueue = localrunner.LogQueue;
 const ResultError = localrunner.ResultError;
 const ExecResult = localrunner.ExecResult;
+const Allocator = std.mem.Allocator;
 
 const log = std.log.scoped(.remote_manager);
 
@@ -20,12 +25,22 @@ pub const DEFAULT_PORT = 5555;
 
 const InboundFrame = union(enum) {
     accepted: Connection.ConnInfo,
-    frame: struct { socket_handle: std.Io.net.Socket.Handle, data: []u8 },
-    closed: std.Io.net.Socket.Handle,
+    /// A parsed message from an agent socket.
+    frame: struct {
+        socket_handle: std.Io.net.Socket.Handle,
+        /// Owns the backing frame of the message.
+        parsed: protocol.OwnedMsg,
+    },
+    /// A frame failed to parse.
+    malformed: struct {
+        socket_handle: std.Io.net.Socket.Handle,
+        err: anyerror,
+    },
 };
 
 const DeadlineEvent = union(enum) { elapsed: u8 };
 
+// TODO: replace with timed wait
 const DeadlineTimer = struct {
     io: std.Io,
     notify: Notify,
@@ -48,16 +63,17 @@ const DeadlineTimer = struct {
         if (self.deadline_ms == deadline_ms) return;
         self.cancel();
         const deadline = deadline_ms orelse return;
+        self.select = .init(self.io, &self.buffer);
         self.select.concurrent(.elapsed, sleepUntil, .{SleepContext{
             .io = self.io,
             .deadline_ms = deadline,
         }}) catch |err| {
-            log.warn("Failed to arm dispatch deadline timer: {s}", .{@errorName(err)});
+            log.warn("Failed to arm deadline timer: {s}", .{@errorName(err)});
             return;
         };
         self.deadline_ms = deadline;
         self.thread = std.Thread.spawn(.{}, wait, .{self}) catch |err| {
-            log.warn("Failed to spawn dispatch deadline thread: {s}", .{@errorName(err)});
+            log.warn("Failed to spawn deadline timer thread: {s}", .{@errorName(err)});
             self.select.cancelDiscard();
             self.deadline_ms = null;
             return;
@@ -83,78 +99,52 @@ const DeadlineTimer = struct {
     fn wait(self: *DeadlineTimer) void {
         var events: [1]DeadlineEvent = undefined;
         const n = self.select.queue.get(self.io, &events, 1) catch return;
-        if (n == 1) self.notify.callback(self.notify.ptr);
-    }
-};
-
-const AgentReader = struct {
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    stream: std.Io.net.Stream,
-    incoming_frames: *MutexQueue(InboundFrame),
-    thread: std.Thread,
-
-    fn start(
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        stream: std.Io.net.Stream,
-        incoming_frames: *MutexQueue(InboundFrame),
-    ) !*AgentReader {
-        const reader = try gpa.create(AgentReader);
-        reader.* = .{
-            .io = io,
-            .gpa = gpa,
-            .stream = stream,
-            .incoming_frames = incoming_frames,
-            .thread = undefined,
-        };
-        reader.thread = try std.Thread.spawn(.{}, run, .{reader});
-        return reader;
-    }
-
-    /// Stop and join the reader thread.
-    fn deinit(self: *AgentReader) void {
-        self.thread.join();
-        self.gpa.destroy(self);
-    }
-
-    fn run(self: *AgentReader) void {
-        var reader = Connection.Reader.init(
-            self.io,
-            self.gpa,
-            self.stream,
-        ) catch |err| {
-            log.warn("Failed to initialize remote agent reader: {s}", .{@errorName(err)});
-            return;
-        };
-        defer reader.deinit();
-        while (true) {
-            const frame = reader.readNextFrame() catch |err| {
-                if (err != error.EndOfStream)
-                    log.debug("Remote agent reader stopped: {s}", .{@errorName(err)});
-                break;
-            };
-            const owned = self.gpa.dupe(u8, frame) catch |err| {
-                log.err("Failed to buffer remote agent frame: {s}", .{@errorName(err)});
-                break;
-            };
-            self.incoming_frames.append(self.gpa, .{ .frame = .{
-                .socket_handle = self.stream.socket.handle,
-                .data = owned,
-            } }) catch |err| {
-                log.err("Failed to queue remote agent frame: {s}", .{@errorName(err)});
-                self.gpa.free(owned);
-                break;
-            };
+        if (n == 1) {
+            self.deadline_ms = null;
+            self.notify.callback(self.notify.ptr);
         }
-        self.incoming_frames.append(self.gpa, .{
-            .closed = self.stream.socket.handle,
-        }) catch |err| log.warn(
-            "Failed to queue remote agent disconnect notice: {s}",
-            .{@errorName(err)},
-        );
     }
 };
+
+/// Incoming-frame sink of the agent workers: stamp frames with the
+/// agent socket and queue them for the manager loop.
+fn pushIncoming(
+    opq: *anyopaque,
+    fd: std.Io.net.Socket.Handle,
+    parsed: protocol.OwnedMsg,
+) error{OutOfMemory}!void {
+    const self: *RemoteManager = @ptrCast(@alignCast(opq));
+    self.incoming_frames.append(self.gpa, .{ .frame = .{
+        .socket_handle = fd,
+        .parsed = parsed,
+    } }) catch |err| {
+        parsed.deinit();
+        if (err == error.Closed) return;
+        return error.OutOfMemory;
+    };
+}
+
+/// Queue a malformed-frame notice for the manager loop.
+fn noteMalformedIncoming(
+    opq: *anyopaque,
+    fd: std.Io.net.Socket.Handle,
+    err: anyerror,
+) error{OutOfMemory}!void {
+    const self: *RemoteManager = @ptrCast(@alignCast(opq));
+    self.incoming_frames.append(self.gpa, .{ .malformed = .{
+        .socket_handle = fd,
+        .err = err,
+    } }) catch |append_err| {
+        if (append_err == error.Closed) return;
+        return error.OutOfMemory;
+    };
+}
+
+/// Wake the manager loop when a connection worker exited.
+fn workerExited(opq: *anyopaque, kind: Connection.WorkerKind) void {
+    _ = kind;
+    RemoteManager.notify(opq);
+}
 
 /// A queued remote job dispatch.
 pub const DispatchRequest = struct {
@@ -166,12 +156,50 @@ pub const DispatchRequest = struct {
     job_name: []u8,
     /// Owned copy of the agent matching spec.
     agent: RemoteRunSpec,
-    /// Serialized `run_job` message, built while the task memory was
-    /// still valid.
-    run_job_payload: []u8,
+    /// Serialized `run_job` message.
+    run_job_payload: ?[]u8 = null,
+    /// Socket handle of the connected remote agent the job was
+    /// dispatched over. Set once the entry enters `dispatched_jobs`.
     agent_fd: ?std.Io.net.Socket.Handle = null,
-    /// Absolute time after which an unavailable dispatch fails.
+    /// Absolute time after which a dispatch with no matching runner fails.
     deadline_ms: ?i64 = null,
+    /// Owned copy of the sync inputs.
+    sync: ?SyncSpec = null,
+    /// Queued post-job phases in execution order.
+    post_job: [2]PostJobPhase = .{ .none, .none },
+    /// Number of queued post-job phases.
+    post_job_len: u2 = 0,
+    /// Index of the currently executing phase.
+    post_job_next: u2 = 0,
+    /// Whether the close acknowledgment of a settled leg is pending.
+    awaiting_close: bool = false,
+    /// Awake-clock time the close wait started at.
+    close_started_ms: i64 = 0,
+    /// Whether the job result event was already emitted.
+    result_emitted: bool = false,
+
+    const PostJobPhase = enum { none, workspace_pull };
+
+    /// Queue `phase` to be executed after the queued phases.
+    fn pushPhase(self: *DispatchRequest, phase: PostJobPhase) void {
+        std.debug.assert(self.post_job_len < self.post_job.len);
+        self.post_job[self.post_job_len] = phase;
+        self.post_job_len += 1;
+    }
+
+    /// The phase currently executing, or `.none`.
+    fn currentPhase(self: *const DispatchRequest) PostJobPhase {
+        if (self.post_job_next == 0 or self.post_job_next > self.post_job_len) return .none;
+        return self.post_job[self.post_job_next - 1];
+    }
+
+    /// Start the next queued phase, consuming it. `.none` once every
+    /// phase finished.
+    fn nextPhase(self: *DispatchRequest) PostJobPhase {
+        if (self.post_job_next >= self.post_job_len) return .none;
+        defer self.post_job_next += 1;
+        return self.post_job[self.post_job_next];
+    }
 
     const RETRY_TIMEOUT_MS = 5 * std.time.ms_per_s;
 
@@ -180,9 +208,77 @@ pub const DispatchRequest = struct {
         gpa.free(self.job_name);
         gpa.free(self.agent.name);
         if (self.agent.addr) |addr| gpa.free(addr);
-        gpa.free(self.run_job_payload);
+        if (self.run_job_payload) |payload| gpa.free(payload);
+        if (self.sync) |s| s.deinit(gpa);
+    }
+
+    /// Whether the job was dispatched over the agent socket `fd`.
+    fn sentOver(self: *const DispatchRequest, fd: std.Io.net.Socket.Handle) bool {
+        const agent_fd = self.agent_fd orelse return false;
+        return agent_fd == fd;
     }
 };
+
+/// Fail a workspace transfer once no frame was queued for this long.
+const SYNC_STALL_TIMEOUT_MS: i64 = 60 * std.time.ms_per_s;
+/// Resolve a post-job leg whose close acknowledgment is pending this long.
+const CLOSE_ACK_TIMEOUT_MS: i64 = 15 * std.time.ms_per_s;
+/// Min interval between throttled sync progress.
+const SYNC_PROGRESS_INTERVAL_MS: i64 = 500;
+
+fn syncSettleHook(ptr: *anyopaque, t: *sync.Transfer) void {
+    const self: *RemoteManager = @ptrCast(@alignCast(ptr));
+    self.settlePull(t.id, t);
+}
+
+/// Wake the manager loop when a producer thread finished.
+fn syncProducerDoneHook(ptr: *anyopaque, t: *sync.Transfer) void {
+    _ = t;
+    const self: *RemoteManager = @ptrCast(@alignCast(ptr));
+    self.wake();
+}
+
+/// Kind of a tracked transfer leg.
+const LegKind = enum { workspace };
+
+/// Immutable fields of a transfer's sync events.
+const SyncLabel = struct {
+    gpa: std.mem.Allocator,
+    manager: *RemoteManager,
+    task_id: []u8,
+    mode: SyncMode,
+    direction: SyncDirection,
+    /// Kind of the leg the label belongs to.
+    leg: LegKind,
+
+    fn free(ptr: *anyopaque) void {
+        const self: *SyncLabel = @ptrCast(@alignCast(ptr));
+        self.gpa.free(self.task_id);
+        self.gpa.destroy(self);
+    }
+};
+
+/// The sync label of a tracked transfer.
+inline fn syncLabel(st: *const sync.Transfer) *SyncLabel {
+    return @ptrCast(@alignCast(st.state.?));
+}
+
+/// Emit the throttled progress of a transfer.
+fn syncProgressHook(ptr: *anyopaque, t: *sync.Transfer, p: sync.Transfer.Progress) void {
+    const label: *SyncLabel = @ptrCast(@alignCast(ptr));
+    label.manager.emitSyncEvent(
+        label.task_id,
+        t.id,
+        label.mode,
+        label.direction,
+        .progress,
+        p.files,
+        p.bytes,
+        p.files_total,
+        p.bytes_total,
+        p.elapsed_ms,
+    );
+}
 
 pub const RemoteCommand = union(enum) {
     dispatch: DispatchRequest,
@@ -193,6 +289,9 @@ pub const EventSink = struct {
     ptr: *anyopaque,
     emit: *const fn (ptr: *anyopaque, event: RemoteEvent) void,
 };
+
+/// Lifecycle phase of a workspace transfer.
+pub const SyncPhase = enum { started, progress, finished, failed };
 
 pub const RemoteEvent = union(enum) {
     agent_changed,
@@ -220,6 +319,26 @@ pub const RemoteEvent = union(enum) {
         /// Owned result.
         result: ExecResult,
     },
+    sync_progress: struct {
+        /// Owned copy of the task id the job belongs to.
+        task_id: []u8,
+        dispatch_id: u64,
+        /// Workspace mode of the transfer.
+        mode: SyncMode,
+        /// Direction of the transfer.
+        direction: SyncDirection,
+        /// Lifecycle stage of the transfer.
+        phase: SyncPhase,
+        /// Files transferred so far.
+        files_done: usize,
+        /// File payload bytes transferred so far.
+        bytes_done: u64,
+        /// Totals of the planned transfer if known.
+        files_total: ?usize = null,
+        bytes_total: ?u64 = null,
+        /// Elapsed time since the transfer started.
+        duration_ms: i64,
+    },
 
     pub fn deinit(event: RemoteEvent, gpa: std.mem.Allocator) void {
         switch (event) {
@@ -234,6 +353,7 @@ pub const RemoteEvent = union(enum) {
                 var result = e.result;
                 result.deinit(gpa);
             },
+            .sync_progress => |e| gpa.free(e.task_id),
         }
     }
 };
@@ -241,7 +361,8 @@ pub const RemoteEvent = union(enum) {
 pub const AgentHandle = struct {
     name: ?[]const u8 = null,
     connection: Connection,
-    reader: *AgentReader,
+    /// The reader and writer workers of the connection.
+    workers: *Connection.Workers,
     last_heartbeat: i64,
 
     fn setName(self: *AgentHandle, gpa: std.mem.Allocator, name: []const u8) !void {
@@ -249,9 +370,14 @@ pub const AgentHandle = struct {
         self.name = try gpa.dupe(u8, name);
     }
 
+    /// The socket handle of the agent connection.
+    fn fd(self: *const AgentHandle) std.Io.net.Socket.Handle {
+        return self.connection.conn.stream.socket.handle;
+    }
+
     fn deinit(self: *AgentHandle, gpa: std.mem.Allocator) void {
-        self.connection.shutdown();
-        self.reader.deinit();
+        self.workers.stop(&self.connection);
+        self.workers.deinit(gpa);
         self.connection.close();
         if (self.name) |name| gpa.free(name);
         self.connection.deinit();
@@ -261,7 +387,6 @@ pub const AgentHandle = struct {
 pub const RemoteManager = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
-    parser: protocol.MsgParser = .init(),
     server: ?std.Io.net.Server = null,
 
     mutex: std.Io.Mutex = .init,
@@ -271,7 +396,7 @@ pub const RemoteManager = struct {
     thread: ?std.Thread = null,
     /// Cancelable worker thread accepting incoming agent connections.
     accept_future: ?std.Io.Future(void) = null,
-    dispatch_timer: DeadlineTimer,
+    deadline_timer: DeadlineTimer,
 
     /// Connected remote agents.
     agents: std.AutoHashMapUnmanaged(std.Io.net.Socket.Handle, AgentHandle),
@@ -283,8 +408,13 @@ pub const RemoteManager = struct {
     /// Source of globally unique dispatch ids.
     next_dispatch_id: std.atomic.Value(u64) = .init(1),
 
-    dispatch_queue: Queue(DispatchRequest),
-    dispatched_jobs: std.AutoHashMapUnmanaged(u64, DispatchRequest),
+    /// Queue of requests ready to be dispatched.
+    dispatch_queue: Queue(DispatchRequest) = .{},
+    /// Currently dispatched job requests waiting to be finished.
+    /// Keyed by job dispatch id.
+    dispatched_jobs: std.AutoHashMapUnmanaged(u64, DispatchRequest) = .empty,
+    /// In-flight workspace transfers, keyed by job dispatch id.
+    syncs: std.AutoHashMapUnmanaged(u64, *sync.Transfer) = .empty,
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator) !*RemoteManager {
         const manager = try gpa.create(RemoteManager);
@@ -294,13 +424,11 @@ pub const RemoteManager = struct {
             .agents = .{},
             .incoming_frames = .init(io),
             .commands = .init(io),
-            .dispatch_timer = undefined,
-            .dispatch_queue = .{},
-            .dispatched_jobs = .{},
+            .deadline_timer = undefined,
         };
         manager.incoming_frames.setNotify(.{ .ptr = manager, .callback = notify });
         manager.commands.setNotify(.{ .ptr = manager, .callback = notify });
-        manager.dispatch_timer.init(io, .{ .ptr = manager, .callback = notify });
+        manager.deadline_timer.init(io, .{ .ptr = manager, .callback = notify });
         return manager;
     }
 
@@ -312,13 +440,24 @@ pub const RemoteManager = struct {
         while (dispatched_it.next()) |req| req.deinit(self.gpa);
         self.dispatched_jobs.deinit(self.gpa);
 
+        // Stop the producers before releasing their sessions
+        var stop_it = self.syncs.iterator();
+        while (stop_it.next()) |entry| entry.value_ptr.*.requestStop();
+        var sync_it = self.syncs.iterator();
+        while (sync_it.next()) |entry| {
+            const st = entry.value_ptr.*;
+            st.join();
+            st.deinit(self.gpa);
+        }
+        self.syncs.deinit(self.gpa);
+
         var it = self.agents.valueIterator();
         while (it.next()) |a| a.deinit(self.gpa);
         self.agents.deinit(self.gpa);
         while (self.incoming_frames.pop()) |item| switch (item) {
             .accepted => |conn| conn.stream.close(self.io),
-            .frame => |frame| self.gpa.free(frame.data),
-            .closed => {},
+            .frame => |frame| frame.parsed.deinit(),
+            .malformed => {},
         };
         self.incoming_frames.deinit(self.gpa);
         while (self.commands.pop()) |command| switch (command) {
@@ -356,7 +495,7 @@ pub const RemoteManager = struct {
 
     /// Release the accept worker, listener and agent connections.
     fn teardown(self: *RemoteManager) void {
-        self.dispatch_timer.cancel();
+        self.deadline_timer.cancel();
         if (self.accept_future) |*future| {
             future.cancel(self.io);
             self.accept_future = null;
@@ -400,8 +539,14 @@ pub const RemoteManager = struct {
                 log.err("Failed to process remote commands: {s}", .{@errorName(err)});
             self.drainAgentInbox() catch |err|
                 log.err("Failed to process remote agent messages: {s}", .{@errorName(err)});
+            self.reapDeadAgents() catch |err|
+                log.err("Failed to remove dead remote agents: {s}", .{@errorName(err)});
+            self.reapStalledSyncs();
+            self.reapClosingJobs();
             self.dispatchJobs() catch |err|
                 log.err("Failed to dispatch remote jobs: {s}", .{@errorName(err)});
+            self.sweepSyncs();
+            self.refreshDeadlineTimer();
 
             self.mutex.lockUncancelable(self.io);
             while (self.running.load(.seq_cst) and !self.work_pending.swap(false, .seq_cst)) {
@@ -409,6 +554,12 @@ pub const RemoteManager = struct {
             }
             self.mutex.unlock(self.io);
         }
+
+        // One final pass so commands queued are still processed and delivered
+        self.drainCommands() catch |err|
+            log.err("Failed to process remote commands: {s}", .{@errorName(err)});
+        self.drainAgentInbox() catch |err|
+            log.err("Failed to process remote agent messages: {s}", .{@errorName(err)});
     }
 
     /// Main loop for the accept worker.
@@ -451,24 +602,39 @@ pub const RemoteManager = struct {
     ///
     /// Returns the unique dispatch id to route agent replies
     /// back to the scheduler.
+    ///
+    /// `error.Closed` means the manager is stopping; the dispatch was
+    /// dropped and the id will never produce job events.
     pub fn pushDispatch(
         self: *RemoteManager,
         task_id: []const u8,
         job_name: []const u8,
         agent: RemoteRunSpec,
         steps: []const task.Step,
-    ) !u64 {
+        sync_spec: ?SyncSpec,
+    ) error{ OutOfMemory, FrameTooLarge, Closed }!u64 {
         const dispatch_id = self.next_dispatch_id.fetchAdd(1, .monotonic);
 
-        const run_job_payload = blk: {
-            const steps_json = try protocol.RunJobMsg.serializeSteps(self.gpa, steps);
-            defer self.gpa.free(steps_json);
-            break :blk try self.parser.serialize(self.gpa, .{ .run_job = .{
-                .job_id = dispatch_id,
-                .steps = steps_json,
-            } });
-        };
+        const sync_s: ?SyncSpec = if (sync_spec) |s| blk: {
+            if (s.mode == .none) break :blk null;
+            break :blk try s.dupe(self.gpa);
+        } else null;
+        errdefer if (sync_s) |*s| s.deinit(self.gpa);
+
+        const post_pull = (sync_s != null and
+            (sync_s.?.direction == .pull or sync_s.?.direction == .both));
+
+        const run_job_payload = try protocol.serialize(self.gpa, .{ .run_job = .{
+            .job_id = dispatch_id,
+            .task_id = task_id,
+            .job_name = job_name,
+            .workspace = if (sync_s) |s| s.mode else .none,
+            .sync = if (sync_s) |s| s.direction else null,
+            .post_pull = post_pull,
+            .steps = .fromSlice(steps),
+        } });
         errdefer self.gpa.free(run_job_payload);
+        if (run_job_payload.len > protocol.MAX_FRAME_SIZE) return error.FrameTooLarge;
 
         const task_id_copy = try self.gpa.dupe(u8, task_id);
         errdefer self.gpa.free(task_id_copy);
@@ -482,12 +648,15 @@ pub const RemoteManager = struct {
             null;
         errdefer if (agent_addr) |addr| self.gpa.free(addr);
 
+        // `error.Closed` means the manager is stopping; the scheduler's
+        // dispatch handler fails the job on any error, so it propagates.
         try self.commands.append(self.gpa, .{ .dispatch = .{
             .dispatch_id = dispatch_id,
             .task_id = task_id_copy,
             .job_name = job_name_copy,
             .agent = .{ .name = agent_name, .addr = agent_addr },
             .run_job_payload = run_job_payload,
+            .sync = sync_s,
         } });
         return dispatch_id;
     }
@@ -502,26 +671,38 @@ pub const RemoteManager = struct {
         };
     }
 
-    /// Process frames read by the blocking per-agent reader workers.
+    /// Remove agents whose reader or writer worker exited.
+    fn reapDeadAgents(self: *RemoteManager) !void {
+        while (true) {
+            var dead_fd: ?std.Io.net.Socket.Handle = null;
+            var it = self.agents.iterator();
+            dead_fd = blk: while (it.next()) |entry| {
+                if (entry.value_ptr.workers.isDead())
+                    break :blk entry.key_ptr.*;
+            } else null;
+            const fd = dead_fd orelse return;
+            self.removeAgentByFd(fd);
+        }
+    }
+
+    /// Process messages parsed by the blocking per-agent reader workers.
     fn drainAgentInbox(self: *RemoteManager) !void {
         while (self.incoming_frames.pop()) |item| switch (item) {
             .accepted => |conn| try self.newAgent(conn),
-            .closed => |socket_handle| self.removeAgentByFd(socket_handle),
             .frame => |frame| {
-                defer self.gpa.free(frame.data);
-                const agent = self.agents.getPtr(frame.socket_handle) orelse continue;
-                const parsed = self.parser.parse(frame.data) catch |err| {
-                    log.warn(
-                        "Discarding remote agent with malformed message: {s}",
-                        .{@errorName(err)},
-                    );
-                    self.removeAgentByFd(frame.socket_handle);
+                defer frame.parsed.deinit();
+                const agent = self.agents.getPtr(frame.socket_handle) orelse {
                     continue;
                 };
-                self.handleMessage(agent, parsed) catch |err| switch (err) {
-                    error.ConnectionError => self.removeAgentByFd(frame.socket_handle),
-                    else => return err,
-                };
+                self.handleMessage(agent, frame.parsed.msg) catch |err| return err;
+            },
+            .malformed => |frame| {
+                if (!self.agents.contains(frame.socket_handle)) continue;
+                log.warn(
+                    "Discarding remote agent with malformed message: {s}",
+                    .{@errorName(frame.err)},
+                );
+                self.removeAgentByFd(frame.socket_handle);
             },
         };
     }
@@ -532,20 +713,26 @@ pub const RemoteManager = struct {
         agent: *AgentHandle,
         code: protocol.ErrorCode,
         message: []const u8,
-    ) error{ConnectionError} {
+    ) void {
         const err_msg: protocol.ErrorMsg = .{ .code = code, .message = message };
-        if (self.parser.serialize(self.gpa, .{ .error_msg = err_msg })) |payload| {
-            defer self.gpa.free(payload);
-            agent.connection.sendFrame(payload) catch |err| log.debug(
-                "Failed to notify agent of rejection: {s}",
+        const payload = protocol.serialize(self.gpa, .{ .error_msg = err_msg }) catch |err| {
+            log.debug(
+                "Failed to serialize agent rejection message: {s}",
                 .{@errorName(err)},
             );
-        } else |err| log.debug(
-            "Failed to serialize agent rejection message: {s}",
-            .{@errorName(err)},
-        );
-        agent.connection.close();
-        return error.ConnectionError;
+            self.removeAgentByFd(agent.fd());
+            return;
+        };
+        agent.workers.outbox.enqueueOwned(payload) catch |err| {
+            self.gpa.free(payload);
+            log.debug(
+                "Failed to queue agent rejection message: {s}",
+                .{@errorName(err)},
+            );
+            self.removeAgentByFd(agent.fd());
+            return;
+        };
+        agent.workers.outbox.finish();
     }
 
     /// Allocate a `job_finished` remote event.
@@ -585,10 +772,22 @@ pub const RemoteManager = struct {
     ) !void {
         switch (msg) {
             .register => |m| {
-                if (m.version != protocol.VERSION)
-                    return self.rejectAgent(agent, .VersionMismatch, "Protocol version mismatch");
-                if (self.isNameTaken(agent, m.hostname))
-                    return self.rejectAgent(agent, .NameTaken, "Agent name already taken");
+                if (m.version != protocol.VERSION) {
+                    self.rejectAgent(
+                        agent,
+                        .VersionMismatch,
+                        "Protocol version mismatch",
+                    );
+                    return;
+                }
+                if (self.isNameTaken(agent, m.hostname)) {
+                    self.rejectAgent(
+                        agent,
+                        .NameTaken,
+                        "Agent name already taken",
+                    );
+                    return;
+                }
                 try agent.setName(self.gpa, m.hostname);
                 try self.emitEvent(.agent_changed);
             },
@@ -605,30 +804,250 @@ pub const RemoteManager = struct {
             .job_log => |m| {
                 const req = self.dispatched_jobs.getPtr(m.job_id) orelse return;
                 const task_id = try self.gpa.dupe(u8, req.task_id);
-                const data = try self.gpa.dupe(u8, m.data);
+                const log_data = try self.gpa.dupe(u8, m.data);
                 try self.emitEvent(.{ .job_output = .{
                     .task_id = task_id,
                     .dispatch_id = m.job_id,
                     .step = m.step,
-                    .data = data,
+                    .data = log_data,
                 } });
             },
-            .job_finish => |m| {
-                const kv = self.dispatched_jobs.fetchRemove(m.job_id) orelse return;
-                var req = kv.value;
-                defer req.deinit(self.gpa);
-                const event = try self.makeJobFinishedEvent(
-                    req.task_id,
-                    req.dispatch_id,
-                    m.success,
-                    null,
-                    m.message,
-                    m.timestamp,
-                );
-                try self.emitEvent(event);
+            .job_finish => |m| try self.handleJobFinish(agent, m),
+            .sync_ack => |m| self.handleSyncAck(agent, m),
+            .file_req => |m| self.handleFileReq(agent, m),
+            .manifest => |m| self.handleSyncManifest(agent, m),
+            .file_chunk => |m| self.handleSyncChunk(agent, m),
+            .file_done => |m| self.handleSyncFileDone(agent, m),
+            .sync_begin, .sync_end => {
+                log.debug("Ignoring sync message '{s}'", .{
+                    @tagName(std.meta.activeTag(msg)),
+                });
             },
             else => {},
         }
+    }
+
+    fn handleJobFinish(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        msg: protocol.JobEndMsg,
+    ) !void {
+        const req = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!req.sentOver(agent.fd())) {
+            log.warn("Ignoring job_finish for job {x} from a different agent", .{msg.job_id});
+            return;
+        }
+
+        if (req.run_job_payload != null) {
+            log.warn(
+                "Ignoring job_finish for job {x} before the run was dispatched",
+                .{msg.job_id},
+            );
+            return self.failSyncedDispatchErr(
+                msg.job_id,
+                "job finished before the run was dispatched",
+                null,
+            );
+        }
+
+        // Ignore duplicate job finish results
+        if (req.result_emitted) {
+            log.debug("Ignoring duplicate job_finish for job {x}", .{msg.job_id});
+            return;
+        }
+        req.result_emitted = true;
+
+        errdefer if (self.dispatched_jobs.fetchRemove(msg.job_id)) |kv| {
+            var dropped = kv.value;
+            self.dropDispatchEntry(&dropped);
+        };
+        const spec = req.sync;
+
+        const event = try self.makeJobFinishedEvent(
+            req.task_id,
+            req.dispatch_id,
+            msg.success,
+            null,
+            msg.message,
+            msg.timestamp,
+        );
+        try self.emitEvent(event);
+
+        // The workspace pull runs for successful jobs whose sync
+        // collects the workspace back. A failed run is never pulled.
+        const sync_pull: bool =
+            msg.success and spec != null and spec.?.mode != .none and
+            (spec.?.direction == .pull or spec.?.direction == .both);
+
+        if (sync_pull) req.pushPhase(.workspace_pull);
+
+        switch (req.nextPhase()) {
+            .workspace_pull => return self.startSyncPull(agent, msg.job_id),
+            .none => return self.finishPostJob(agent, msg.job_id),
+        }
+    }
+
+    /// Complete a push workspace transfer. Send `run_job` after an
+    /// affirmative ack or fail the dispatch.
+    fn handleSyncAck(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        msg: protocol.SyncAckMsg,
+    ) void {
+        const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!entry.sentOver(agent.fd())) {
+            log.warn("Ignoring sync ack for job {x} from a different agent", .{msg.job_id});
+            return;
+        }
+        if (entry.awaiting_close) {
+            // Only the positive close acknowledgment advances the phases
+            if (!msg.ok) return;
+            entry.awaiting_close = false;
+            switch (entry.nextPhase()) {
+                .none => return self.finishPostJob(agent, msg.job_id),
+                .workspace_pull => unreachable,
+            }
+        }
+        if (!self.syncs.contains(msg.job_id)) return;
+        if (!msg.ok) return self.failSyncedDispatch(
+            msg.job_id,
+            msg.message orelse "workspace transfer rejected",
+        );
+        const taken = self.takeSync(msg.job_id) orelse return;
+        defer taken.deinit(self.gpa);
+        self.emitSyncTerminal(taken, .finished);
+        self.sendRunJob(agent, msg.job_id);
+    }
+
+    /// Queue an agent file request for its transfer's producer.
+    fn handleFileReq(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        msg: protocol.FileReqMsg,
+    ) void {
+        const st = self.syncs.get(msg.job_id) orelse return;
+        const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!entry.sentOver(agent.fd())) return;
+        st.pushRequest(msg.path) catch |err| switch (err) {
+            error.Closed => {}, // the transfer is being torn down
+            error.TooManyRequests => self.failSyncedDispatchErr(
+                msg.job_id,
+                "peer exceeded the file request limit",
+                error.TooManyRequests,
+            ),
+            error.OutOfMemory => self.failSyncedDispatchErr(
+                msg.job_id,
+                "failed to queue the file request",
+                error.OutOfMemory,
+            ),
+        };
+    }
+
+    /// Accept one page of a pull transfer's manifest, then pump it.
+    fn handleSyncManifest(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        msg: protocol.ManifestMsg,
+    ) void {
+        const st = self.syncs.get(msg.job_id) orelse {
+            log.debug("Ignoring manifest for unknown sync {x}", .{msg.job_id});
+            return;
+        };
+        if (st.receiver() == null) {
+            log.debug("Ignoring manifest for transfer {x} without a receiver", .{msg.job_id});
+            return;
+        }
+        const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!entry.sentOver(agent.fd())) return;
+        st.receive(.{ .page = .{
+            .total_entries = msg.total_entries,
+            .entries = msg.entries,
+        } });
+    }
+
+    /// Write one file chunk of a pull transfer into its destination.
+    fn handleSyncChunk(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        msg: protocol.FileChunkMsg,
+    ) void {
+        const st = self.syncs.get(msg.job_id) orelse {
+            log.debug("Ignoring file chunk for unknown sync {x}", .{msg.job_id});
+            return;
+        };
+        if (st.receiver() == null) {
+            log.debug("Ignoring file chunk for transfer {x} without a receiver", .{msg.job_id});
+            return;
+        }
+        const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!entry.sentOver(agent.fd())) return;
+        st.receive(.{ .chunk = .{
+            .path = msg.path,
+            .offset = msg.offset,
+            .data = msg.data,
+        } });
+    }
+
+    /// Complete one file of a pull transfer, then pump it.
+    fn handleSyncFileDone(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        msg: protocol.FileDoneMsg,
+    ) void {
+        const st = self.syncs.get(msg.job_id) orelse {
+            log.debug("Ignoring file_done for unknown sync {x}", .{msg.job_id});
+            return;
+        };
+        if (st.receiver() == null) {
+            log.debug("Ignoring file_done for transfer {x} without a receiver", .{msg.job_id});
+            return;
+        }
+        const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!entry.sentOver(agent.fd())) return;
+        st.receive(.{ .done = .{
+            .path = msg.path,
+            .permissions = msg.permissions,
+            .hash = msg.hash,
+        } });
+    }
+
+    /// Settle a post-job pull leg. Commit the receiver, report the
+    /// outcome, then close the leg.
+    fn settlePull(self: *RemoteManager, job_id: u64, st: *sync.Transfer) void {
+        const kv = self.syncs.fetchRemove(job_id) orelse return;
+        std.debug.assert(kv.value == st);
+
+        defer st.deinit(self.gpa);
+        const recv = st.receiver() orelse return;
+        const ok = recv.commit();
+
+        self.emitSyncTerminal(st, if (ok) .finished else .failed);
+
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        const fd = entry.agent_fd orelse return;
+        const agent = self.agents.getPtr(fd) orelse return;
+
+        // Close the leg and wait for acknowledgment
+        entry.awaiting_close = true;
+        entry.close_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        self.sendSyncEnd(agent, job_id);
+    }
+
+    /// Tell the agent a pull transfer is done and its sender can stop.
+    fn sendSyncEnd(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        const payload = protocol.serialize(self.gpa, .{
+            .sync_end = .{ .job_id = job_id },
+        }) catch return;
+        self.sendMessageOwned(agent, payload) catch self.gpa.free(payload);
+    }
+
+    /// Tell the agent to release a job, unloading it from memory. If the
+    /// job is running or has an active sync, it is cancelled.
+    fn sendReleaseJob(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        const payload = protocol.serialize(self.gpa, .{
+            .release_job = .{ .job_id = job_id },
+        }) catch return;
+        self.sendMessageOwned(agent, payload) catch self.gpa.free(payload);
     }
 
     /// Find if a connected and registered agent exists with the name
@@ -647,16 +1066,25 @@ pub const RemoteManager = struct {
         return false;
     }
 
-    /// Dispatch all jobs in the queue to agents
+    /// Process the dispatch requests currently in the queue.
     fn dispatchJobs(self: *RemoteManager) !void {
-        const count = self.dispatch_queue.len();
         const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
-        var earliest_deadline_ms: ?i64 = null;
 
-        for (0..count) |_| {
+        const queued_count = self.dispatch_queue.len();
+        for (0..queued_count) |_| {
             var req = self.dispatch_queue.pop() orelse unreachable;
-            if (self.findAgent(req.agent)) |agent| {
-                try self.dispatchJob(agent, req);
+            const agent = self.findAgent(req.agent);
+
+            if (agent) |a| {
+                // Check if in-flight workspace transfers for the agent
+                if (req.sync != null and self.agentBusySync(a)) {
+                    // Wait for the transfer to be completed before dispatching
+                    req.deadline_ms = null;
+                    self.dispatch_queue.append(self.gpa, req) catch |err| {
+                        req.deinit(self.gpa);
+                        return err;
+                    };
+                } else try self.dispatchJob(a, req);
                 continue;
             }
 
@@ -670,14 +1098,10 @@ pub const RemoteManager = struct {
                     req.deinit(self.gpa);
                     return err;
                 };
-                earliest_deadline_ms = if (earliest_deadline_ms) |earliest|
-                    @min(earliest, deadline_ms)
-                else
-                    deadline_ms;
                 continue;
             }
 
-            // Failed to find matching agent
+            // Failed to dispatch in time
             defer req.deinit(self.gpa);
             log.warn("No remote runner for job '{s}' within timeout", .{req.job_name});
             const event = try self.makeJobFinishedEvent(
@@ -690,60 +1114,566 @@ pub const RemoteManager = struct {
             );
             try self.emitEvent(event);
         }
-        self.dispatch_timer.setDeadline(earliest_deadline_ms);
     }
 
-    /// Dispatch a job to an agent.
-    ///
-    /// Takes ownership of `req` once it is registered as dispatched.
+    /// Arm the deadline timer for the earliest queue deadline or
+    /// transfer stall deadline.
+    fn refreshDeadlineTimer(self: *RemoteManager) void {
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        var min = struct {
+            time: ?i64 = null,
+            fn set(s: *@This(), t: i64) void {
+                s.time = if (s.time) |v| @min(v, t) else t;
+            }
+        }{};
+        // Check dispatch requests
+        var it = self.dispatch_queue.iterator();
+        while (it.next()) |node| {
+            const deadline = node.value.deadline_ms orelse continue;
+            min.set(deadline);
+        }
+        // Check in-flight transfers
+        var sync_it = self.syncs.iterator();
+        while (sync_it.next()) |entry| {
+            const st = entry.value_ptr.*;
+            const stall_at = st.lastActivityMs() + SYNC_STALL_TIMEOUT_MS;
+            min.set(stall_at);
+        }
+        // Check pending leg-close acknowledgments
+        var job_it = self.dispatched_jobs.iterator();
+        while (job_it.next()) |entry| {
+            if (!entry.value_ptr.awaiting_close) continue;
+            min.set(entry.value_ptr.close_started_ms + CLOSE_ACK_TIMEOUT_MS);
+        }
+        const deadline = min.time orelse {
+            self.deadline_timer.cancel();
+            return;
+        };
+        if (self.deadline_timer.deadline_ms) |armed| {
+            if (armed > now_ms and armed <= deadline) return;
+        }
+        self.deadline_timer.setDeadline(deadline);
+    }
+
+    /// Process a single dispatch request. Takes ownership of `req`.
     fn dispatchJob(
         self: *RemoteManager,
         agent: *AgentHandle,
         req: DispatchRequest,
     ) !void {
         var dispatched = req;
-        dispatched.agent_fd = agent.connection.conn.stream.socket.handle;
+        dispatched.agent_fd = agent.fd();
         self.dispatched_jobs.put(self.gpa, dispatched.dispatch_id, dispatched) catch |err| {
             dispatched.deinit(self.gpa);
             return err;
         };
-        // Send the pre-serialized job message to the agent
-        self.sendMessage(agent, dispatched.run_job_payload) catch {
-            // Remove runner and send an error to scheduler
-            const kv = self.dispatched_jobs.fetchRemove(dispatched.dispatch_id) orelse return;
-            var failed = kv.value;
-            defer failed.deinit(self.gpa);
-            const event = self.makeJobFinishedEvent(
-                failed.task_id,
-                failed.dispatch_id,
-                false,
-                error.RunnerNotConnected,
-                "Failed to send job to remote runner",
-                std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
-            ) catch return;
-            self.emitEvent(event) catch {};
+        // Sync the workspace before dispatching. A pull-only spec runs
+        // the job right away.
+        if (dispatched.sync) |s| if (s.direction == .push or s.direction == .both) {
+            return self.startSyncPush(agent, dispatched.dispatch_id);
         };
+        self.sendRunJob(agent, dispatched.dispatch_id);
+    }
+
+    /// Send the queued `run_job` payload of a dispatched job.
+    fn sendRunJob(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        // Take ownership of the payload
+        const payload = entry.run_job_payload orelse return;
+        entry.run_job_payload = null;
+        self.sendMessageOwned(agent, payload) catch |err| {
+            self.gpa.free(payload);
+            self.failRunJobSend(job_id, err);
+        };
+    }
+
+    /// Fail a dispatched job whose `run_job` message could not be sent.
+    fn failRunJobSend(self: *RemoteManager, job_id: u64, err: anyerror) void {
+        const kv = self.dispatched_jobs.fetchRemove(job_id) orelse return;
+        var failed = kv.value;
+        defer failed.deinit(self.gpa);
+        const frame_too_large = err == error.FrameTooLarge;
+        const event = self.makeJobFinishedEvent(
+            failed.task_id,
+            failed.dispatch_id,
+            false,
+            if (frame_too_large) error.MessageTooLarge else error.RunnerNotConnected,
+            if (frame_too_large)
+                "Remote job message exceeds the frame limit"
+            else
+                "Failed to send job to remote runner",
+            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        ) catch return;
+        self.emitEvent(event) catch {};
+    }
+
+    /// Create and track the workspace transfer of a dispatched job.
+    fn trackSyncTransfer(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        entry: *const DispatchRequest,
+        direction: SyncDirection,
+    ) !*sync.Transfer {
+        // `.both` should run as a separate `.push` and `.pull` syncs
+        std.debug.assert(direction != .both);
+
+        const spec = entry.sync orelse return error.NoSyncSpec;
+        const roles = try self.workspaceRoles(entry, direction);
+        const serve: sync.Transfer.Serve = if (spec.mode == .persistent) .requests else .stream;
+        return self.trackTransfer(agent, entry, .workspace, direction, spec.mode, roles, serve);
+    }
+
+    /// Create and track a transfer leg of a dispatch.
+    fn trackTransfer(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        entry: *const DispatchRequest,
+        leg: LegKind,
+        direction: SyncDirection,
+        mode: SyncMode,
+        roles_in: sync.Transfer.Roles,
+        serve: sync.Transfer.Serve,
+    ) !*sync.Transfer {
+        std.debug.assert(direction != .both);
+        const job_id = entry.dispatch_id;
+        if (self.syncs.contains(job_id)) return error.SyncAlreadyActive;
+
+        var roles = roles_in;
+        var consumed = false;
+        errdefer {
+            if (!consumed) {
+                if (roles.receiver) |*r| r.deinit();
+                if (roles.sender) |*s| s.deinit();
+            }
+        }
+
+        const st = blk: {
+            const wire_link = try sync.WireLink.init(
+                self.gpa,
+                &agent.workers.outbox,
+                job_id,
+            );
+            errdefer wire_link.deinit();
+
+            const label = try self.gpa.create(SyncLabel);
+            errdefer self.gpa.destroy(label);
+            label.* = .{
+                .gpa = self.gpa,
+                .manager = self,
+                .task_id = try self.gpa.dupe(u8, entry.task_id),
+                .mode = mode,
+                .direction = direction,
+                .leg = leg,
+            };
+            errdefer self.gpa.free(label.task_id);
+
+            const st = try sync.Transfer.init(
+                self.io,
+                self.gpa,
+                roles,
+                .{
+                    .id = job_id,
+                    .link = wire_link.link(),
+                    .serve = serve,
+                    .progress_interval_ms = SYNC_PROGRESS_INTERVAL_MS,
+                    .state = label,
+                    .state_deinit = SyncLabel.free,
+                    .hooks = .{
+                        .ptr = self,
+                        .progress_ptr = label,
+                        .settle = syncSettleHook,
+                        .producer_done = syncProducerDoneHook,
+                        .progress = syncProgressHook,
+                    },
+                },
+            );
+            consumed = true;
+            break :blk st;
+        };
+        errdefer st.deinit(self.gpa);
+        try self.syncs.put(self.gpa, job_id, st);
+        return st;
+    }
+
+    /// Build the roles of one workspace transfer from the dispatch's
+    /// sync spec.
+    fn workspaceRoles(
+        self: *RemoteManager,
+        entry: *const DispatchRequest,
+        direction: SyncDirection,
+    ) !sync.Transfer.Roles {
+        const spec = entry.sync orelse return error.NoSyncSpec;
+        switch (direction) {
+            .push => return .{
+                .sender = try .init(self.io, self.gpa, spec.root, spec.exclude),
+            },
+            .pull => {
+                var ws = try sync.openDestination(self.io, self.gpa, spec.root);
+                errdefer ws.deinit();
+                return .{ .receiver = try .init(self.io, self.gpa, ws, .{
+                    .task_id = entry.task_id,
+                    .job_name = entry.job_name,
+                    .exclude = .fromSlice(spec.exclude),
+                    .deletes = false,
+                }) };
+            },
+            // The wire should never carry `.both`. Should be divided
+            // to `.push` and `.pull`.
+            .both => return error.UnsupportedDirection,
+        }
+    }
+
+    /// Announce the tracked transfer of a dispatched job. Emit the
+    /// `started` event and send `sync_begin`.
+    fn announceSyncTransfer(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        entry: *const DispatchRequest,
+        direction: SyncDirection,
+    ) !void {
+        const spec = entry.sync orelse return error.NoSyncSpec;
+        return self.announceTransfer(
+            agent,
+            entry,
+            direction,
+            spec.mode,
+            spec.exclude,
+        );
+    }
+
+    /// Announce a tracked transfer leg.
+    fn announceTransfer(
+        self: *RemoteManager,
+        agent: *AgentHandle,
+        entry: *const DispatchRequest,
+        direction: SyncDirection,
+        mode: SyncMode,
+        exclude: []const []const u8,
+    ) !void {
+        const job_id = entry.dispatch_id;
+
+        self.emitSyncEvent(
+            entry.task_id,
+            job_id,
+            mode,
+            direction,
+            .started,
+            0,
+            0,
+            null,
+            null,
+            0,
+        );
+
+        log.debug(
+            "Workspace sync {x} begin: task='{s}' job='{s}' mode={s} direction={s}",
+            .{ job_id, entry.task_id, entry.job_name, @tagName(mode), @tagName(direction) },
+        );
+
+        const begin = try protocol.serialize(self.gpa, .{ .sync_begin = .{
+            .job_id = job_id,
+            .task_id = entry.task_id,
+            .job_name = entry.job_name,
+            .mode = mode,
+            .direction = direction,
+            .exclude = .fromSlice(exclude),
+        } });
+        errdefer self.gpa.free(begin);
+        try self.sendMessageOwned(agent, begin);
+    }
+
+    /// Start the pre-job workspace transfer of a dispatched job.
+    fn startSyncPush(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        if (entry.sync == null) return;
+
+        const st = self.trackSyncTransfer(agent, entry, .push) catch |err|
+            return self.failSyncedDispatchErr(job_id, "failed to start the workspace transfer", err);
+        self.announceSyncTransfer(agent, entry, .push) catch |err|
+            return self.failSyncedDispatchErr(job_id, "failed to start the workspace transfer", err);
+
+        if (st.sender() != null) {
+            st.spawnProducer() catch |err| return self.failSyncedDispatchErr(
+                job_id,
+                "failed to start the workspace transfer worker",
+                err,
+            );
+        }
+    }
+
+    /// Start the post-job workspace pull of a finished job.
+    fn startSyncPull(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        std.debug.assert(entry.currentPhase() == .workspace_pull);
+        const spec = entry.sync orelse return;
+
+        _ = self.trackSyncTransfer(agent, entry, .pull) catch |err| {
+            log.warn(
+                "Workspace pull for job '{s}' ({x}) failed to start: {s}",
+                .{ entry.job_name, job_id, @errorName(err) },
+            );
+            self.emitSyncEvent(
+                entry.task_id,
+                job_id,
+                spec.mode,
+                .pull,
+                .failed,
+                0,
+                0,
+                null,
+                null,
+                0,
+            );
+            if (self.dispatched_jobs.fetchRemove(job_id)) |kv| {
+                var req = kv.value;
+                self.dropDispatchEntry(&req);
+            }
+            // Tell the agent to not expect a pull
+            self.sendReleaseJob(agent, job_id);
+            return;
+        };
+        self.announceSyncTransfer(agent, entry, .pull) catch |err|
+            return self.failSyncedDispatchErr(job_id, "failed to start the workspace transfer", err);
+    }
+
+    /// Release a finished job whose post-job phases all completed.
+    fn finishPostJob(self: *RemoteManager, agent: ?*AgentHandle, job_id: u64) void {
+        const kv = self.dispatched_jobs.fetchRemove(job_id) orelse return;
+        var req = kv.value;
+        const target = agent orelse blk: {
+            const fd = req.agent_fd orelse {
+                self.dropDispatchEntry(&req);
+                return;
+            };
+            break :blk self.agents.getPtr(fd);
+        };
+        if (target) |a| self.sendReleaseJob(a, job_id);
+        self.dropDispatchEntry(&req);
+    }
+
+    /// Emit one sync progress event.
+    fn emitSyncEvent(
+        self: *RemoteManager,
+        task_id: []const u8,
+        dispatch_id: u64,
+        mode: SyncMode,
+        direction: SyncDirection,
+        phase: SyncPhase,
+        files_done: usize,
+        bytes_done: u64,
+        files_total: ?usize,
+        bytes_total: ?u64,
+        duration_ms: i64,
+    ) void {
+        const event = RemoteEvent{ .sync_progress = .{
+            .task_id = self.gpa.dupe(u8, task_id) catch return,
+            .dispatch_id = dispatch_id,
+            .mode = mode,
+            .direction = direction,
+            .phase = phase,
+            .files_done = files_done,
+            .bytes_done = bytes_done,
+            .files_total = files_total,
+            .bytes_total = bytes_total,
+            .duration_ms = duration_ms,
+        } };
+        self.emitEvent(event) catch {};
+    }
+
+    /// Emit the terminal sync progress event of an in-flight transfer.
+    fn emitSyncTerminal(
+        self: *RemoteManager,
+        st: *const sync.Transfer,
+        phase: SyncPhase,
+    ) void {
+        if (st.state) |state| {
+            const label: *SyncLabel = @ptrCast(@alignCast(state));
+            const p = st.progress();
+            self.emitSyncEvent(
+                label.task_id,
+                st.id,
+                label.mode,
+                label.direction,
+                phase,
+                p.files,
+                p.bytes,
+                p.files_total,
+                p.bytes_total,
+                p.elapsed_ms,
+            );
+            return;
+        }
+        // Transfers created outside the tracking path carry no label.
+        const entry = self.dispatched_jobs.getPtr(st.id) orelse return;
+        const spec = entry.sync orelse return;
+        const p = st.progress();
+        self.emitSyncEvent(
+            entry.task_id,
+            st.id,
+            spec.mode,
+            .pull,
+            phase,
+            p.files,
+            p.bytes,
+            p.files_total,
+            p.bytes_total,
+            p.elapsed_ms,
+        );
+    }
+
+    /// Fail transfers whose producer thread reported a failure.
+    fn sweepSyncs(self: *RemoteManager) void {
+        while (true) {
+            const Target: type = struct { job_id: u64, st: *sync.Transfer };
+            var it = self.syncs.iterator();
+            const next: ?Target = blk: while (it.next()) |entry| {
+                const st = entry.value_ptr.*;
+                if (st.producer.status.load(.acquire) == .failed) {
+                    break :blk .{ .job_id = entry.key_ptr.*, .st = st };
+                }
+            } else null;
+            const target = next orelse return;
+            const failure = target.st.producer.reportedFailure() orelse continue;
+            self.failSyncedDispatchErr(
+                target.job_id,
+                failure.message,
+                failure.err,
+            );
+        }
+    }
+
+    /// Whether the agent has an in-flight workspace transfer.
+    fn agentBusySync(self: *RemoteManager, agent: *const AgentHandle) bool {
+        var it = self.syncs.iterator();
+        while (it.next()) |entry| {
+            const owner = self.dispatched_jobs.getPtr(entry.key_ptr.*) orelse continue;
+            if (owner.sentOver(agent.fd())) return true;
+        }
+        return false;
+    }
+
+    /// Remove the transfer of a job and stop its producer thread.
+    ///
+    /// Returns the stopped transfer for the caller to emit and free.
+    fn takeSync(self: *RemoteManager, job_id: u64) ?*sync.Transfer {
+        const kv = self.syncs.fetchRemove(job_id) orelse return null;
+        const st = kv.value;
+        st.requestStop();
+        st.join();
+        return st;
+    }
+
+    /// Fail transfers that stopped making queue progress.
+    fn reapStalledSyncs(self: *RemoteManager) void {
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        while (true) {
+            const Stalled: type = struct { job_id: u64, agent_fd: std.Io.net.Socket.Handle };
+            var it = self.syncs.iterator();
+            const stalled: ?Stalled = blk: while (it.next()) |entry| {
+                const st = entry.value_ptr.*;
+                if (now_ms >= st.lastActivityMs() + SYNC_STALL_TIMEOUT_MS) {
+                    const owner = self.dispatched_jobs.getPtr(entry.key_ptr.*) orelse continue;
+                    break :blk .{ .job_id = entry.key_ptr.*, .agent_fd = owner.agent_fd orelse continue };
+                }
+            } else null;
+            const target = stalled orelse return;
+            self.failSyncedDispatch(target.job_id, "workspace transfer stalled");
+            self.removeAgentByFd(target.agent_fd);
+        }
+    }
+
+    /// Resolve post-job legs whose close acknowledgment timed out.
+    fn reapClosingJobs(self: *RemoteManager) void {
+        const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        while (true) {
+            var it = self.dispatched_jobs.iterator();
+            const job_id = blk: while (it.next()) |entry| {
+                if (!entry.value_ptr.awaiting_close) continue;
+                if (now_ms < entry.value_ptr.close_started_ms + CLOSE_ACK_TIMEOUT_MS) continue;
+                break :blk entry.key_ptr.*;
+            } else return;
+            log.warn("Timed out waiting for the close acknowledgment of job {x}", .{job_id});
+            self.failSyncedDispatchErr(job_id, "timed out waiting for the leg close acknowledgment", null);
+        }
+    }
+
+    /// Fail a dispatch whose workspace transfer did not complete.
+    fn failSyncedDispatch(self: *RemoteManager, job_id: u64, message: []const u8) void {
+        self.failSyncedDispatchErr(job_id, message, null);
+    }
+
+    /// Fail a dispatch whose workspace transfer did not complete,
+    /// logging the error behind the failure alongside `message`.
+    fn failSyncedDispatchErr(
+        self: *RemoteManager,
+        job_id: u64,
+        message: []const u8,
+        err: ?anyerror,
+    ) void {
+        if (self.takeSync(job_id)) |st| {
+            defer st.deinit(self.gpa);
+            self.emitSyncTerminal(st, .failed);
+        }
+        const kv = self.dispatched_jobs.fetchRemove(job_id) orelse return;
+        var req = kv.value;
+        if (err) |e| {
+            log.warn("Workspace sync failed for job '{s}' ({x}): {s} ({s})", .{
+                req.job_name,
+                job_id,
+                message,
+                @errorName(e),
+            });
+        } else {
+            log.warn("Workspace sync failed for job '{s}' ({x}): {s}", .{
+                req.job_name,
+                job_id,
+                message,
+            });
+        }
+        // Tell the agent to tear the job as well
+        if (self.findAgent(req.agent)) |agent| self.sendReleaseJob(agent, job_id);
+
+        if (req.currentPhase() != .none or req.awaiting_close) {
+            return self.dropDispatchEntry(&req);
+        }
+        defer req.deinit(self.gpa);
+
+        const event = self.makeJobFinishedEvent(
+            req.task_id,
+            req.dispatch_id,
+            false,
+            error.SyncFailed,
+            message,
+            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        ) catch {
+            log.warn("Failed to report remote job {x} as failed", .{job_id});
+            return;
+        };
+        self.emitEvent(event) catch {};
     }
 
     /// Push a command to cancel a job from running.
     pub fn cancelJob(self: *RemoteManager, job_id: u64) !void {
-        try self.commands.append(self.gpa, .{ .cancel = .{ .job_id = job_id } });
+        self.commands.append(self.gpa, .{
+            .cancel = .{ .job_id = job_id },
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Closed => {},
+        };
     }
 
-    /// Cancel a job from running.
-    /// Send a cancel request to the remote agent if currently running.
+    /// Cancel a job from running. Send a cancel request to the
+    /// remote agent if currently running.
     fn cancelJobNow(self: *RemoteManager, job_id: u64) !void {
+        if (self.takeSync(job_id)) |st| {
+            defer st.deinit(self.gpa);
+            self.emitSyncTerminal(st, .failed);
+        }
         if (self.dispatched_jobs.fetchRemove(job_id)) |kv| {
             var req = kv.value;
-            defer req.deinit(self.gpa);
-            const agent = self.findAgent(req.agent) orelse return;
-            const msg: protocol.CancelJobMsg = .{ .job_id = req.dispatch_id };
-            const payload = try self.parser.serialize(self.gpa, .{
-                .cancel_job = msg,
-            });
-            defer self.gpa.free(payload);
-            try self.sendMessage(agent, payload);
-            return;
+            const agent = self.findAgent(req.agent);
+            self.dropDispatchEntry(&req);
+            if (agent) |a| self.sendReleaseJob(a, job_id);
         }
         // Cancel queued requests that were not dispatched yet
         var it = self.dispatch_queue.iterator();
@@ -757,16 +1687,22 @@ pub const RemoteManager = struct {
         }
     }
 
-    /// Send a message to the agent.
-    /// Remove agent if not connected.
-    fn sendMessage(
+    /// Queue a message for delivery to the agent by its writer thread,
+    /// transferring ownership of `message` to the writer queue on success.
+    ///
+    /// Remove agent if the connection can no longer accept frames.
+    fn sendMessageOwned(
         self: *RemoteManager,
         agent: *AgentHandle,
-        message: []const u8,
+        message: []u8,
     ) !void {
-        agent.connection.sendFrame(message) catch {
-            self.removeAgentByFd(agent.connection.conn.stream.socket.handle);
-            return error.NotConnected;
+        agent.workers.outbox.enqueueOwned(message) catch |err| switch (err) {
+            error.FrameTooLarge => return err,
+            else => {
+                const fd = agent.connection.conn.stream.socket.handle;
+                self.removeAgentByFd(fd);
+                return error.NotConnected;
+            },
         };
     }
 
@@ -800,27 +1736,49 @@ pub const RemoteManager = struct {
         return true;
     }
 
-    /// Save new agent
+    /// Save a new remote agent.
     fn newAgent(self: *RemoteManager, conn: Connection.ConnInfo) !void {
-        const res = try self.agents.getOrPut(self.gpa, conn.stream.socket.handle);
-        if (!res.found_existing) {
-            res.value_ptr.* = .{
-                .connection = try .initConn(self.io, conn),
-                .reader = try AgentReader.start(
-                    self.io,
-                    self.gpa,
-                    conn.stream,
-                    &self.incoming_frames,
-                ),
-                .last_heartbeat = std.Io.Timestamp.now(self.io, .real).toSeconds(),
-            };
+        const fd = conn.stream.socket.handle;
+        const res = try self.agents.getOrPut(self.gpa, fd);
+        if (res.found_existing) return;
+        errdefer {
+            _ = self.agents.remove(fd);
             self.agent_count.store(self.agents.count(), .seq_cst);
-            try self.emitEvent(.agent_changed);
         }
+
+        var connection: Connection = try .initConn(self.io, conn);
+        errdefer connection.deinit();
+
+        const workers = try Connection.Workers.start(
+            self.io,
+            self.gpa,
+            &connection,
+            .{ .ptr = self, .push = pushIncoming, .malformed = noteMalformedIncoming },
+            .{ .ptr = self, .callback = workerExited },
+            null,
+        );
+        errdefer {
+            workers.stop(&connection);
+            workers.deinit(self.gpa);
+        }
+
+        res.value_ptr.* = .{
+            .connection = connection,
+            .workers = workers,
+            .last_heartbeat = std.Io.Timestamp.now(self.io, .real).toSeconds(),
+        };
+        self.agent_count.store(self.agents.count(), .seq_cst);
+        self.emitEvent(.agent_changed) catch |err|
+            log.warn("Failed to emit agent_changed: {s}", .{@errorName(err)});
     }
 
+    /// Fail a dispatched job whose runner disconnected while executing the job.
     fn failDisconnectedJob(self: *RemoteManager, req: DispatchRequest) void {
         defer req.deinit(self.gpa);
+        log.warn("Remote runner disconnected. Failing job '{s}' ({x})", .{
+            req.job_name,
+            req.dispatch_id,
+        });
         const event = self.makeJobFinishedEvent(
             req.task_id,
             req.dispatch_id,
@@ -833,25 +1791,69 @@ pub const RemoteManager = struct {
             return;
         };
         self.emitEvent(event) catch {};
-        log.warn("Remote runner disconnected; failing job '{s}' ({x})", .{
-            req.job_name,
+    }
+
+    /// Fail a dispatched job whose workspace transfer was interrupted
+    /// by the agent disconnecting.
+    fn failInterruptedSync(self: *RemoteManager, req: DispatchRequest) void {
+        defer req.deinit(self.gpa);
+        log.warn(
+            "Remote runner disconnected during the workspace sync of job '{s}' ({x})",
+            .{ req.job_name, req.dispatch_id },
+        );
+        const event = self.makeJobFinishedEvent(
+            req.task_id,
             req.dispatch_id,
-        });
+            false,
+            ResultError.SyncFailed,
+            "Remote runner disconnected during the workspace transfer",
+            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        ) catch {
+            log.warn("Failed to report remote job {x} as failed", .{req.dispatch_id});
+            return;
+        };
+        self.emitEvent(event) catch {};
+    }
+
+    /// Free a removed dispatch entry.
+    fn dropDispatchEntry(self: *RemoteManager, req: *DispatchRequest) void {
+        req.deinit(self.gpa);
     }
 
     fn failJobsForAgent(self: *RemoteManager, fd: std.Io.net.Socket.Handle) void {
+        // Fail the agent's in-flight transfers, stopping their producers
         while (true) {
-            var job_id: ?u64 = null;
+            var sync_it = self.syncs.iterator();
+            const sync_id: ?u64 = blk: while (sync_it.next()) |entry| {
+                const owner = self.dispatched_jobs.getPtr(entry.key_ptr.*) orelse continue;
+                if (!owner.sentOver(fd)) continue;
+                break :blk entry.key_ptr.*;
+            } else null;
+            const job_id = sync_id orelse break;
+            if (self.takeSync(job_id)) |st| {
+                defer st.deinit(self.gpa);
+                self.emitSyncTerminal(st, .failed);
+            }
+        }
+        // Fail jobs
+        while (true) {
             var it = self.dispatched_jobs.iterator();
-            while (it.next()) |entry| {
+            const job_id = blk: while (it.next()) |entry| {
                 const job_fd = entry.value_ptr.agent_fd orelse continue;
                 if (job_fd != fd) continue;
-                job_id = entry.key_ptr.*;
-                break;
+                break :blk entry.key_ptr.*;
+            } else break;
+            const kv = self.dispatched_jobs.fetchRemove(job_id) orelse continue;
+            var req = kv.value;
+            if (req.currentPhase() != .none or req.awaiting_close) {
+                self.dropDispatchEntry(&req);
+                continue;
             }
-            const id = job_id orelse break;
-            const req = self.dispatched_jobs.fetchRemove(id) orelse continue;
-            self.failDisconnectedJob(req.value);
+            if (req.sync != null and req.run_job_payload != null) {
+                self.failInterruptedSync(req);
+            } else {
+                self.failDisconnectedJob(req);
+            }
         }
     }
 
@@ -860,12 +1862,8 @@ pub const RemoteManager = struct {
         self.failJobsForAgent(fd);
         var kv = self.agents.fetchRemove(fd);
         if (kv) |*e| {
-            const fd_val: usize = switch (@typeInfo(std.Io.net.Socket.Handle)) {
-                .pointer => @intFromPtr(fd),
-                else => @intCast(fd),
-            };
             log.info("Remote agent disconnected (fd={d}, name={s})", .{
-                fd_val,
+                fdNum(fd),
                 e.value.name orelse "unregistered",
             });
             e.value.deinit(self.gpa);
@@ -886,3 +1884,705 @@ pub const RemoteManager = struct {
         }
     }
 };
+
+/// Numeric value of a socket handle.
+fn fdNum(fd: std.Io.net.Socket.Handle) usize {
+    return switch (@typeInfo(std.Io.net.Socket.Handle)) {
+        .pointer => @intFromPtr(fd),
+        else => @intCast(fd),
+    };
+}
+
+/// Coerce an integer into a socket handle. Test-only.
+fn fdHandle(v: anytype) std.Io.net.Socket.Handle {
+    const Handle = std.Io.net.Socket.Handle;
+    return switch (@typeInfo(Handle)) {
+        .pointer => @ptrFromInt(@as(usize, @intCast(v))),
+        else => v,
+    };
+}
+
+/// Serialize and send one protocol message over a test writer.
+fn sendProtocolMsg(
+    writer: *Connection.Writer,
+    gpa: std.mem.Allocator,
+    msg: protocol.Msg,
+) !void {
+    const payload = try msg.serialize(gpa);
+    defer gpa.free(payload);
+    try writer.sendFrame(payload);
+}
+
+/// Read exactly one frame and require it to carry `tag`.
+fn expectNextMsg(
+    gpa: std.mem.Allocator,
+    reader: *Connection.Reader,
+    comptime tag: std.meta.Tag(protocol.Msg),
+) !protocol.OwnedMsg {
+    const frame = try reader.readNextFrame();
+    const owned = try gpa.dupe(u8, frame);
+    const msg = try protocol.parseOwned(gpa, owned);
+    if (std.meta.activeTag(msg.msg) != tag) {
+        msg.deinit();
+        return error.UnexpectedMessage;
+    }
+    return msg;
+}
+
+const testutil = @import("../testing/utils.zig");
+const expect = std.testing.expect;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+test "sync_transfer_thread_queues_frames_in_order" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Source workspace with one file spanning several chunks.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try gpa.alloc(u8, 3 * protocol.SYNC_CHUNK_SIZE);
+    defer gpa.free(content);
+    for (content, 0..) |*byte, i| byte.* = @truncate(i);
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "big.bin", content);
+    defer gpa.free(source_root);
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+
+    // A one-frame budget forces the producer to wait between chunks
+    var agent = try FakeAgent.init(io, gpa, protocol.SYNC_CHUNK_SIZE + 512);
+    defer agent.deinit(gpa);
+
+    const st = try testTransfer(io, gpa, agent.writer, source_root, 7);
+    try manager.syncs.put(manager.gpa, 7, st);
+    try st.spawnProducer();
+
+    // Drain frames while the producer runs
+    var frames: std.ArrayList([]u8) = .empty;
+    defer {
+        for (frames.items) |frame| gpa.free(frame);
+        frames.deinit(gpa);
+    }
+    var waited: usize = 0;
+    while (st.producer.status.load(.acquire) == .running) {
+        try expect(waited < 5000);
+        waited += 1;
+        while (agent.writer.send_queue.tryPop()) |frame|
+            try frames.append(gpa, frame);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    while (agent.writer.send_queue.tryPop()) |frame|
+        try frames.append(gpa, frame);
+
+    try expect(st.producer.status.load(.acquire) == .ended);
+    try expect(st.sender().?.pending == null);
+    // 3 chunk frames + file_done + manifest page + sync_end
+    try expect(frames.items.len == 6);
+
+    // The queued frames must reproduce the source in order.
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(gpa);
+    for (frames.items) |frame| {
+        const msg = try protocol.Msg.parse(frame);
+        switch (msg) {
+            .file_chunk => |c| {
+                try expect(c.offset == received.items.len);
+                try expectEqualStrings("big.bin", c.path);
+                try received.appendSlice(gpa, c.data);
+            },
+            .file_done => |f| {
+                try expect(std.mem.eql(u8, received.items, content));
+                try expectEqualStrings("big.bin", f.path);
+                var digest: protocol.Digest = undefined;
+                protocol.Hash.hash(content, &digest, .{});
+                const hex = protocol.hexDigest(digest);
+                try expectEqualStrings(&hex, f.hash.?);
+            },
+            .manifest => |m| {
+                try expect(m.job_id == 7);
+                try expect(m.total_entries == 1);
+                try expect(m.entries.len() == 1);
+                const entry = m.entries.at(0).?;
+                try expectEqualStrings("big.bin", entry.path);
+                try expect(entry.size == content.len);
+                try expect(entry.mtime_ms != 0);
+            },
+            .sync_end => |e| try expect(e.job_id == 7),
+            else => return error.Unexpected,
+        }
+    }
+    try expect(std.mem.eql(u8, received.items, content));
+}
+
+test "sync_transfer_persistent_serves_requests" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Source workspace with a small file and one spanning several chunks.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try gpa.alloc(u8, 3 * protocol.SYNC_CHUNK_SIZE);
+    defer gpa.free(content);
+    for (content, 0..) |*byte, i| byte.* = @truncate(i);
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "big.bin", content);
+    defer gpa.free(source_root);
+    // A second, small file served first.
+    try testutil.writeFileInDir(io, tmp.dir, "small.txt", "tiny");
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+
+    var agent = try FakeAgent.init(io, gpa, 4 * 1024 * 1024);
+    defer agent.deinit(gpa);
+
+    const st = try testTransferServe(
+        io,
+        gpa,
+        agent.writer,
+        source_root,
+        8,
+        .requests,
+    );
+    try manager.syncs.put(manager.gpa, 8, st);
+    try st.spawnProducer();
+
+    // Drain frames until the manifest page arrived
+    var frames: std.ArrayList([]u8) = .empty;
+    defer {
+        for (frames.items) |frame| gpa.free(frame);
+        frames.deinit(gpa);
+    }
+    var manifest_seen = false;
+    var waited: usize = 0;
+    while (!manifest_seen) {
+        try expect(waited < 5000);
+        waited += 1;
+        while (agent.writer.send_queue.tryPop()) |frame| {
+            const msg = try protocol.Msg.parse(frame);
+            manifest_seen = manifest_seen or msg == .manifest;
+            try frames.append(gpa, frame);
+        }
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+
+    // Ask for both files
+    if (st.inbox) |*inbox| {
+        try inbox.append(gpa, try gpa.dupe(u8, "small.txt"));
+        try inbox.append(gpa, try gpa.dupe(u8, "big.bin"));
+    }
+
+    waited = 0;
+    while (st.sender().?.files < 2) {
+        try expect(waited < 5000);
+        waited += 1;
+        while (agent.writer.send_queue.tryPop()) |frame|
+            try frames.append(gpa, frame);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    while (agent.writer.send_queue.tryPop()) |frame|
+        try frames.append(gpa, frame);
+
+    st.requestStop();
+    st.join();
+    try expect(st.producer.status.load(.acquire) == .running);
+    try expect(manager.syncs.count() == 1);
+
+    // Persistent mode queues the manifest pages first, then only the
+    // requested files.
+    var seen_small = false;
+    var seen_big = false;
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(gpa);
+    for (frames.items) |frame| {
+        const msg = try protocol.Msg.parse(frame);
+        switch (msg) {
+            .manifest => |m| {
+                try expect(m.total_entries == 2);
+            },
+            .file_chunk => |c| {
+                if (!std.mem.eql(u8, c.path, "big.bin")) continue;
+                try expect(c.offset == received.items.len);
+                try received.appendSlice(gpa, c.data);
+            },
+            .file_done => |f| {
+                if (std.mem.eql(u8, f.path, "small.txt")) {
+                    seen_small = true;
+                    continue;
+                }
+                try expectEqualStrings("big.bin", f.path);
+                try expect(std.mem.eql(u8, received.items, content));
+                seen_big = true;
+            },
+            .sync_end => return error.Unexpected,
+            else => {},
+        }
+    }
+    try expect(seen_small and seen_big);
+    try expect(st.sender().?.files_total.? == 2);
+    try expect(st.sender().?.bytes_total.? == 4 + content.len);
+}
+
+test "pull_disconnect_reports_only_the_sync_terminal" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // A destination root with one file
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dest_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "out.txt", "output");
+    defer gpa.free(dest_root);
+
+    var sink = testutil.RemoteEventSink.init(io, gpa);
+    defer sink.deinit();
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
+
+    // Standalone writer for a transfer without a live connection
+    const writer = try gpa.create(Connection.Writer);
+    writer.* = .init(io, gpa, undefined);
+    defer {
+        writer.deinit();
+        gpa.destroy(writer);
+    }
+
+    const st = try testPullTransfer(io, gpa, writer, dest_root, 7);
+    try manager.syncs.put(manager.gpa, 7, st);
+    var req: DispatchRequest = .{
+        .dispatch_id = 7,
+        .task_id = try manager.gpa.dupe(u8, "pull-task"),
+        .job_name = try manager.gpa.dupe(u8, "build"),
+        .agent = .{ .name = try manager.gpa.dupe(u8, "runner1") },
+        .sync = .{
+            .root = try manager.gpa.dupe(u8, dest_root),
+            .mode = .persistent,
+            .direction = .pull,
+        },
+        .agent_fd = fdHandle(1),
+    };
+    // The job finished and its result was emitted before the pull
+    req.pushPhase(.workspace_pull);
+    _ = req.nextPhase();
+    try manager.dispatched_jobs.put(manager.gpa, 7, req);
+
+    manager.failJobsForAgent(fdHandle(1));
+    try expect(manager.syncs.count() == 0);
+    try expect(manager.dispatched_jobs.count() == 0);
+
+    // The pull reports its own terminal event; no job result is
+    // emitted a second time.
+    var saw_failed = false;
+    while (sink.queue.pop()) |event| {
+        defer event.deinit(gpa);
+        switch (event) {
+            .sync_progress => |p| {
+                try expect(p.phase == .failed);
+                try expect(p.direction == .pull);
+                saw_failed = true;
+            },
+            .job_finished => return error.Unexpected,
+            else => {},
+        }
+    }
+    try expect(saw_failed);
+}
+
+test "sync_transfer_persistent_multi_page_manifest" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // A source root of long-named files whose manifest cannot fit one
+    // page: `queueManifest` must split it at MANIFEST_PAGE_BUDGET.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const count: usize = 1000;
+    for (0..count) |i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(
+            &name_buf,
+            "padded-entry-{d:0>6}-with-a-long-name.bin",
+            .{i},
+        );
+        try testutil.writeFileInDir(io, tmp.dir, name, "x");
+    }
+    const source_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(source_root);
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+
+    var agent = try FakeAgent.init(io, gpa, 4 * 1024 * 1024);
+    defer agent.deinit(gpa);
+
+    const st = try testTransferServe(
+        io,
+        gpa,
+        agent.writer,
+        source_root,
+        9,
+        .requests,
+    );
+    try manager.syncs.put(manager.gpa, 9, st);
+    try st.spawnProducer();
+
+    // Drain frames until every manifest page arrived
+    var frames: std.ArrayList([]u8) = .empty;
+    defer {
+        for (frames.items) |frame| gpa.free(frame);
+        frames.deinit(gpa);
+    }
+    var manifest_frames: usize = 0;
+    var waited: usize = 0;
+    while (manifest_frames < 2) {
+        try expect(waited < 5000);
+        waited += 1;
+        while (agent.writer.send_queue.tryPop()) |frame| {
+            const msg = try protocol.Msg.parse(frame);
+            if (msg == .manifest) manifest_frames += 1;
+            try frames.append(gpa, frame);
+        }
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    while (agent.writer.send_queue.tryPop()) |frame|
+        try frames.append(gpa, frame);
+
+    // Every page promises the full entry count and the pages tile all
+    // entries without duplicates; persistent mode queues no file data
+    // and no sync_end before the first request.
+    var declared_paths: std.ArrayList([]const u8) = .empty;
+    defer declared_paths.deinit(gpa);
+    var seen = std.StringHashMap(void).init(gpa);
+    defer seen.deinit();
+    var total_declared: u32 = 0;
+    for (frames.items) |frame| {
+        const msg = try protocol.Msg.parse(frame);
+        switch (msg) {
+            .manifest => |m| {
+                try expect(m.total_entries == count);
+                total_declared += @as(u32, @intCast(m.entries.len()));
+                var it = m.entries.iterator();
+                while (it.next()) |entry| {
+                    const gop = try seen.getOrPut(entry.path);
+                    try expect(!gop.found_existing);
+                    try declared_paths.append(gpa, entry.path);
+                }
+            },
+            .file_done => return error.Unexpected,
+            .sync_end => return error.Unexpected,
+            else => {},
+        }
+    }
+    try expect(total_declared == count);
+
+    // Serve every declared path through the request inbox
+    for (declared_paths.items) |path|
+        if (st.inbox) |*inbox| try inbox.append(gpa, try gpa.dupe(u8, path));
+
+    waited = 0;
+    while (st.sender().?.files < count) {
+        try expect(waited < 5000);
+        waited += 1;
+        while (agent.writer.send_queue.tryPop()) |frame|
+            try frames.append(gpa, frame);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    while (agent.writer.send_queue.tryPop()) |frame|
+        try frames.append(gpa, frame);
+
+    st.requestStop();
+    st.join();
+    try expect(st.producer.status.load(.acquire) == .running);
+
+    // Every requested file was served exactly once and the transfer
+    // still never sends sync_end.
+    var done_count: usize = 0;
+    var sync_end_count: usize = 0;
+    for (frames.items) |frame| {
+        const msg = try protocol.Msg.parse(frame);
+        switch (msg) {
+            .file_done => done_count += 1,
+            .sync_end => sync_end_count += 1,
+            else => {},
+        }
+    }
+    try expect(done_count == count);
+    try expect(sync_end_count == 0);
+    try expect(st.sender().?.files_total.? == count);
+    try expect(st.sender().?.bytes_total.? == count);
+}
+
+test "sync_transfer_fails_on_closed_queue" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Source workspace with one file spanning several chunks.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try gpa.alloc(u8, 3 * protocol.SYNC_CHUNK_SIZE);
+    defer gpa.free(content);
+    for (content, 0..) |*byte, i| byte.* = @truncate(i);
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "big.bin", content);
+    defer gpa.free(source_root);
+
+    var sink = testutil.RemoteEventSink.init(io, gpa);
+    defer sink.deinit();
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
+
+    // A one-frame budget parks the producer with a pending frame
+    var agent = try FakeAgent.init(io, gpa, protocol.SYNC_CHUNK_SIZE + 512);
+    defer agent.deinit(gpa);
+
+    try putTestDispatch(manager, 7, source_root, fdHandle(1));
+
+    const st = try testTransfer(io, gpa, agent.writer, source_root, 7);
+    try manager.syncs.put(manager.gpa, 7, st);
+    try st.spawnProducer();
+
+    var waited: usize = 0;
+    while (st.sender().?.pending == null) {
+        try expect(waited < 5000);
+        waited += 1;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+
+    // Once the queue is closed, the producer reports the failure and
+    // the sweep removes the transfer and fails the dispatch.
+    agent.writer.closeQueue();
+    waited = 0;
+    while (st.producer.status.load(.acquire) == .running) {
+        try expect(waited < 5000);
+        waited += 1;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try expect(st.producer.status.load(.acquire) == .failed);
+
+    manager.sweepSyncs();
+    try expect(manager.syncs.count() == 0);
+
+    var finished = try sink.waitJobFinished(io);
+    defer finished.deinit(gpa);
+    try expect(!finished.job_finished.success);
+    try expect(finished.job_finished.result.err.? == error.SyncFailed);
+    try expectEqualStrings("connection closed", finished.job_finished.result.msg.?);
+}
+
+/// Create one push transfer over `source_root` without spawning its
+/// producer thread.
+fn testTransfer(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    writer: *Connection.Writer,
+    source_root: []const u8,
+    job_id: u64,
+) !*sync.Transfer {
+    return testTransferServe(io, gpa, writer, source_root, job_id, .stream);
+}
+
+/// Create one push transfer with an explicit serving model.
+fn testTransferServe(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    writer: *Connection.Writer,
+    source_root: []const u8,
+    job_id: u64,
+    serve: sync.Transfer.Serve,
+) !*sync.Transfer {
+    const wire_link = try sync.WireLink.init(gpa, writer, job_id);
+    const st = try sync.Transfer.init(io, gpa, .{
+        .sender = try sync.Sender.init(io, gpa, source_root, &.{}),
+    }, .{
+        .id = job_id,
+        .link = wire_link.link(),
+        .serve = serve,
+    });
+    return st;
+}
+
+/// Create one pull transfer collecting into `dest_root`.
+fn testPullTransfer(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    writer: *Connection.Writer,
+    dest_root: []const u8,
+    job_id: u64,
+) !*sync.Transfer {
+    const wire_link = try sync.WireLink.init(gpa, writer, job_id);
+    var ws = try sync.openDestination(io, gpa, dest_root);
+    errdefer ws.deinit();
+    const st = try sync.Transfer.init(io, gpa, .{
+        .receiver = try sync.Receiver.init(io, gpa, ws, .{
+            .task_id = "pull-task",
+            .job_name = "build",
+            .deletes = false,
+        }),
+    }, .{
+        .id = job_id,
+        .link = wire_link.link(),
+    });
+    return st;
+}
+
+/// A fake agent with a bounded writer queue and no worker threads.
+const FakeAgent = struct {
+    writer: *Connection.Writer,
+
+    fn init(
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        budget_bytes: usize,
+    ) !FakeAgent {
+        const writer = try gpa.create(Connection.Writer);
+        errdefer gpa.destroy(writer);
+        writer.* = .init(io, gpa, undefined);
+        writer.send_queue.budget_bytes = budget_bytes;
+        return .{ .writer = writer };
+    }
+
+    fn deinit(self: *FakeAgent, gpa: std.mem.Allocator) void {
+        self.writer.deinit();
+        gpa.destroy(self.writer);
+    }
+};
+
+/// Register a dispatched sync job with owned request fields.
+fn putTestDispatch(
+    manager: *RemoteManager,
+    job_id: u64,
+    source_root: []const u8,
+    agent_fd: std.Io.net.Socket.Handle,
+) !void {
+    try manager.dispatched_jobs.put(manager.gpa, job_id, .{
+        .dispatch_id = job_id,
+        .task_id = try manager.gpa.dupe(u8, "stall-task"),
+        .job_name = try manager.gpa.dupe(u8, "build"),
+        .agent = .{ .name = try manager.gpa.dupe(u8, "runner1") },
+        .sync = .{
+            .root = try manager.gpa.dupe(u8, source_root),
+            .mode = .ephemeral,
+            .direction = .push,
+        },
+        .agent_fd = agent_fd,
+    });
+}
+
+test "sync_stall_reaper_fails_and_disconnects" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Standalone writers for transfers without a live agent connection.
+    const writer2 = try gpa.create(Connection.Writer);
+    writer2.* = .init(io, gpa, undefined);
+    defer {
+        writer2.deinit();
+        gpa.destroy(writer2);
+    }
+    const writer3 = try gpa.create(Connection.Writer);
+    writer3.* = .init(io, gpa, undefined);
+    defer {
+        writer3.deinit();
+        gpa.destroy(writer3);
+    }
+
+    // Source workspace with one file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "f.bin", "data");
+    defer gpa.free(source_root);
+
+    var sink = testutil.RemoteEventSink.init(io, gpa);
+    defer sink.deinit();
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
+
+    const listen_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+
+    var client = try Connection.init(io);
+    try client.connect(server.socket.address);
+    defer client.deinit();
+
+    const agent_stream = try server.accept(io);
+    const agent_fd = agent_stream.socket.handle;
+
+    var agent_connection = try Connection.initConn(io, .{
+        .stream = agent_stream,
+        .address = agent_stream.socket.address,
+    });
+    const workers = try Connection.Workers.start(
+        io,
+        gpa,
+        &agent_connection,
+        .{ .ptr = manager, .push = pushIncoming, .malformed = noteMalformedIncoming },
+        .{ .ptr = manager, .callback = workerExited },
+        null,
+    );
+    try manager.agents.put(manager.gpa, agent_fd, .{
+        .connection = agent_connection,
+        .workers = workers,
+        .last_heartbeat = 0,
+    });
+
+    try putTestDispatch(manager, 7, source_root, agent_fd);
+
+    const stalled = try testTransfer(io, gpa, &workers.outbox, source_root, 7);
+    try manager.syncs.put(manager.gpa, 7, stalled);
+
+    const unacked = try testTransfer(io, gpa, writer2, source_root, 8);
+    try manager.syncs.put(manager.gpa, 8, unacked);
+    try putTestDispatch(manager, 8, source_root, fdHandle(2));
+
+    const fresh = try testTransfer(io, gpa, writer3, source_root, 9);
+    try manager.syncs.put(manager.gpa, 9, fresh);
+
+    const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    stalled.last_activity_ms.store(now_ms - SYNC_STALL_TIMEOUT_MS - 1, .release);
+    unacked.last_activity_ms.store(now_ms - SYNC_STALL_TIMEOUT_MS - 1, .release);
+
+    manager.reapStalledSyncs();
+
+    // Stalled and unacked transfers are gone, the progressing one
+    // survives, and the stalled agent is disconnected.
+    try expect(manager.syncs.get(7) == null);
+    try expect(manager.syncs.get(8) == null);
+    try expect(manager.syncs.get(9) != null);
+    try expect(manager.dispatched_jobs.count() == 0);
+    try expect(manager.agents.count() == 0);
+
+    // Two SyncFailed results, two failed sync transfers and one
+    // agent_changed from the disconnect
+    var job_finished_count: usize = 0;
+    var agent_changed_count: usize = 0;
+    var sync_failed_count: usize = 0;
+    while (sink.queue.pop()) |event| {
+        defer event.deinit(gpa);
+        switch (event) {
+            .job_finished => |finished| {
+                job_finished_count += 1;
+                try expect(!finished.success);
+                try expect(finished.result.err != null);
+                try expect(finished.result.err.? == error.SyncFailed);
+                try expectEqualStrings(
+                    "workspace transfer stalled",
+                    finished.result.msg.?,
+                );
+            },
+            .agent_changed => agent_changed_count += 1,
+            .sync_progress => |progress| {
+                try expect(progress.phase == .failed);
+                try expectEqualStrings("stall-task", progress.task_id);
+                sync_failed_count += 1;
+            },
+            .job_started, .job_output => {},
+        }
+    }
+    try expect(sync_failed_count == 2);
+    try expect(job_finished_count == 2);
+    try expect(agent_changed_count == 1);
+}

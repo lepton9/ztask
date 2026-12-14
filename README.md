@@ -191,6 +191,50 @@ You can change the IP address and port that the remote runner connects to:
 ztask runner --name runner1 --address 127.0.0.1 --port 5555
 ```
 
+### Workspace sync
+
+Remote jobs can sync a directory between the manager and the runner over the 
+same connection the jobs use. The block only affects jobs running on a remote 
+runner. Add a `sync` block to a task to sync every remote job, or to a single 
+job to replace it as a whole:
+
+```yaml
+name: "Sync example"
+sync:
+  root: .            # manager-side directory, relative to the task cwd
+  mode: persistent   # ephemeral (default) | persistent | none
+  direction: push    # push (default) | pull | both
+  exclude:           # workspace-relative glob patterns to skip
+    - .zig-cache
+    - node_modules
+jobs:
+  build:
+    run_on: remote:runner1
+    steps:
+      - command: "zig build"
+```
+
+Modes:
+- `ephemeral` (default): the whole workspace is transferred before every
+  run into a fresh directory on the runner and deleted after the run.
+- `persistent`: the runner keeps the workspace between runs under its data 
+  directory. After the first full transfer, only files whose size, mtime or 
+  permissions changed are sent.
+- `none`: no transfer. Usable as a job-level opt-out of a task-level sync.
+
+Directions:
+- `push` (default): sync the manager directory to the runner before the
+  job runs.
+- `pull`: after a successful job, collect the runner workspace back into the 
+  `root` directory. A failed run is never pulled. Collection never deletes: 
+  unrelated files already in `root` survive.
+- `both`: push before the run, pull after it.
+
+Glob rules: patterns are `/`-separated and relative to `root`. `*`
+matches within a single path segment, `**` crosses segments
+(`src/**`, `**/*.zig`), `?` matches a single character, and a pattern
+without `/` matches that segment at any depth.
+
 ### Data directory
 
 The data directory is where the metadata and logs for tasks and task runs is 

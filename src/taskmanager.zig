@@ -9,6 +9,7 @@ const task_zig = @import("types/task.zig");
 const MutexQueue = @import("types/queue.zig").MutexQueue;
 const event_hub = @import("types/event_hub.zig");
 const Task = task_zig.Task;
+const localrunner = @import("runner/localrunner.zig");
 const RunnerPool = @import("runner/runnerpool.zig").RunnerPool;
 const Scheduler = scheduler.Scheduler;
 const TriggerRegistration = scheduler.TriggerRegistration;
@@ -128,6 +129,26 @@ pub const TaskManager = struct {
             err: anyerror,
             msg: ?[]const u8 = null,
         },
+        /// Workspace transfer progress of a remote job dispatch.
+        sync_progress: struct {
+            task_id: u64,
+            dispatch_id: u64,
+            /// Workspace mode of the transfer.
+            mode: task_zig.SyncMode,
+            /// Direction of the transfer.
+            direction: task_zig.SyncDirection,
+            /// Lifecycle stage of the transfer.
+            phase: remotemanager.SyncPhase,
+            /// Files transferred so far.
+            files_done: usize,
+            /// File payload bytes transferred so far.
+            bytes_done: u64,
+            /// Totals of the planned transfer if known.
+            files_total: ?usize = null,
+            bytes_total: ?u64 = null,
+            /// Elapsed time since the transfer started.
+            duration_ms: i64,
+        },
         wake,
 
         pub const ErrorScope = enum {
@@ -149,6 +170,7 @@ pub const TaskManager = struct {
                     .err = e.err,
                     .msg = if (e.msg) |msg| try gpa.dupe(u8, msg) else null,
                 } },
+                .sync_progress => |e| .{ .sync_progress = e },
                 .wake => .wake,
             };
         }
@@ -158,6 +180,7 @@ pub const TaskManager = struct {
                 .run_finished => {},
                 .info => |e| gpa.free(e.msg),
                 .err => |e| if (e.msg) |msg| gpa.free(msg),
+                .sync_progress => {},
                 .wake => {},
             }
         }
@@ -300,12 +323,12 @@ pub const TaskManager = struct {
         args: anytype,
     ) void {
         const custom_msg = std.fmt.allocPrint(self.gpa, fmt, args) catch return;
+        log.err("{any}: error: {any} - '{s}'", .{ scope, err, custom_msg });
         self.publishEvent(.{ .err = .{
             .scope = scope,
             .msg = custom_msg,
             .err = err,
         } });
-        log.err("{any}: error: {any} - '{s}'", .{ scope, err, custom_msg });
     }
 
     /// Handle error and push it to the event queue.
@@ -314,11 +337,11 @@ pub const TaskManager = struct {
         scope: Event.ErrorScope,
         err: anyerror,
     ) void {
+        log.err("{any}: error: {any}", .{ scope, err });
         self.publishEvent(.{ .err = .{
             .scope = scope,
             .err = err,
         } });
-        log.err("{any}: error: {any}", .{ scope, err });
     }
 
     /// Add an info event to the event queue.
@@ -329,10 +352,10 @@ pub const TaskManager = struct {
         args: anytype,
     ) void {
         const msg = std.fmt.allocPrint(self.gpa, fmt, args) catch return;
+        log.info("task={d} {s}", .{ task_id, msg });
         self.publishEvent(.{
             .info = .{ .task_id = task_id, .msg = msg },
         });
-        log.info("task={d} {s}", .{ task_id, msg });
     }
 
     /// Callback for the scheduler for adding info events.
@@ -457,12 +480,19 @@ pub const TaskManager = struct {
             self.processControlEvents() catch |err| {
                 self.emitError(.task_manager, err);
             };
-            self.updateSchedulers() catch |err| {
+            const schedulers_pending = self.updateSchedulers() catch |err| blk: {
                 self.emitError(.scheduler, err);
+                break :blk false;
             };
             self.prefetchTaskRuns() catch |err| {
                 self.emitError(.task_manager, err);
             };
+
+            if (schedulers_pending) {
+                self.work_pending.store(true, .seq_cst);
+                // Yield the mutex before continuing work
+                self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
 
             // Wait until there is work to do
             self.work_mutex.lockUncancelable(self.io);
@@ -536,7 +566,7 @@ pub const TaskManager = struct {
             .waiting, .completed => {
                 s.*.status = .inactive;
                 self.unregisterAll(s);
-                s.update();
+                _ = s.update(true);
                 self.tasks_changed.store(true, .seq_cst);
             },
             else => {},
@@ -635,7 +665,7 @@ pub const TaskManager = struct {
         const key = gop.key_ptr.*;
 
         self.watcher.addFileWatch(key, .{ .recursive = recursive }) catch |err| {
-            if (new_entry) if (self.watch_map.fetchRemove(key)) |kv| {
+            defer if (new_entry) if (self.watch_map.fetchRemove(key)) |kv| {
                 var entry = kv.value;
                 entry.direct.deinit(self.gpa);
                 entry.recursive.deinit(self.gpa);
@@ -782,6 +812,18 @@ pub const TaskManager = struct {
         }
     }
 
+    /// Queue one log event of a remote job.
+    fn queueSchedulerLog(
+        self: *TaskManager,
+        sched: *Scheduler,
+        event: localrunner.LogEvent,
+    ) error{OutOfMemory}!void {
+        sched.log_queue.append(self.gpa, event) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Closed => {},
+        };
+    }
+
     /// Handle a remote manager event.
     ///
     /// Events for tasks or dispatches that no longer exist are dropped.
@@ -796,7 +838,7 @@ pub const TaskManager = struct {
             .job_started => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
                 const node = sched.remoteJobNode(e.dispatch_id) orelse return;
-                try sched.log_queue.append(self.gpa, .{
+                try queueSchedulerLog(self, sched, .{
                     .job_started = .{
                         .job_id = node.id,
                         .name = null,
@@ -807,7 +849,7 @@ pub const TaskManager = struct {
             .job_output => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
                 const node = sched.remoteJobNode(e.dispatch_id) orelse return;
-                try sched.log_queue.append(self.gpa, .{
+                try queueSchedulerLog(self, sched, .{
                     .job_output = .{
                         .job_id = node.id,
                         .step = e.step,
@@ -820,7 +862,7 @@ pub const TaskManager = struct {
             .job_finished => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
                 const node = sched.remoteJobNode(e.dispatch_id) orelse return;
-                try sched.log_queue.append(self.gpa, .{
+                try queueSchedulerLog(self, sched, .{
                     .job_finished = .{
                         .job_id = node.id,
                         .name = null,
@@ -842,6 +884,21 @@ pub const TaskManager = struct {
                 self.gpa.free(e.task_id);
                 owned = false;
             },
+            .sync_progress => |e| {
+                const sched = self.getScheduler(e.task_id) orelse return;
+                self.publishEvent(.{ .sync_progress = .{
+                    .task_id = sched.task.id.value,
+                    .dispatch_id = e.dispatch_id,
+                    .mode = e.mode,
+                    .direction = e.direction,
+                    .phase = e.phase,
+                    .files_done = e.files_done,
+                    .bytes_done = e.bytes_done,
+                    .files_total = e.files_total,
+                    .bytes_total = e.bytes_total,
+                    .duration_ms = e.duration_ms,
+                } });
+            },
         }
     }
 
@@ -857,26 +914,29 @@ pub const TaskManager = struct {
         }
     }
 
-    /// Advance the schedulers
-    fn updateSchedulers(self: *TaskManager) !void {
+    /// Advance the schedulers. Returns true when some schedulers still have
+    /// unprocessed events left.
+    fn updateSchedulers(self: *TaskManager) !bool {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
         // No tasks running or waiting
         if (self.schedulers.count() == 0) {
             self.idle_cond.broadcast(self.io);
-            return;
+            return false;
         }
 
         var needs_followup = false;
+        var pending_events = false;
         var it = self.schedulers.valueIterator();
         while (it.next()) |s| switch (s.*.status) {
             .running => {
-                s.*.update();
+                if (s.*.update(false)) pending_events = true;
                 if (s.*.status != .running) needs_followup = true;
             },
             .completed => {
-                s.*.update();
+                // Drain the remaining events fully before the task is unloaded
+                _ = s.*.update(true);
                 if (s.*.task.hasTriggers()) {
                     s.*.status = .waiting;
                 } else s.*.status = .inactive;
@@ -922,6 +982,7 @@ pub const TaskManager = struct {
         if (self.schedulers.count() == 0) {
             self.idle_cond.broadcast(self.io);
         } else if (needs_followup) self.signalWork();
+        return pending_events;
     }
 
     /// Unload a task and its scheduler from memory

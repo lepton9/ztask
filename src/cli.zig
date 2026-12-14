@@ -21,7 +21,7 @@ pub const cli_spec: zcli.CliApp = .{
         .name = options.PROGRAM_NAME,
         .auto_help = true,
         .auto_version = true,
-        .help_max_width = 80,
+        .help_max_width = 90,
         .exclusive_group_mode = .combined,
     },
     .commands = commands,
@@ -641,25 +641,30 @@ fn cmdRunnerFn(ptr: *anyopaque) !void {
             break :blk @truncate(@as(u64, @intCast(port)));
         } else break :blk null;
     };
-    var opts: run.AgentOptions = .{ .name = name };
+    var diagnostics: GenericDiagnostics = .{};
+    defer diagnostics.deinit(ctx.run_ctx.gpa);
+    var opts: run.AgentOptions = .{ .name = name, .diagnostics = &diagnostics };
 
     if (addr) |a| opts.connect.addr = a.value.?.string;
     if (port) |p| opts.connect.port = p;
 
     if (getRunnerAmount(ctx)) |n| opts.runners_n = n;
 
-    return run.runAgent(ctx.run_ctx, opts) catch |err| switch (err) {
-        error.NameTaken => ctx.fatal(
-            "Another remote runner with name '{s}' already connected to {s}:{d}",
-            .{
-                opts.name, opts.connect.addr, opts.connect.port,
-            },
-        ),
-        error.VersionMismatch => ctx.fatal(
-            "Remote runner protocol is incompatible with the server at {s}:{d}. Update the runner to match the server version",
-            .{ opts.connect.addr, opts.connect.port },
-        ),
-        else => {},
+    return run.runAgent(ctx.run_ctx, opts) catch |err| {
+        if (diagnostics.message) |msg| ctx.fatal("{s}", .{msg});
+        switch (err) {
+            error.NameTaken => ctx.fatal(
+                "Another remote runner with name '{s}' already connected to {s}:{d}",
+                .{
+                    opts.name, opts.connect.addr, opts.connect.port,
+                },
+            ),
+            error.VersionMismatch => ctx.fatal(
+                "Remote runner protocol is incompatible with the server at {s}:{d}. Update the runner to match the server version",
+                .{ opts.connect.addr, opts.connect.port },
+            ),
+            else => ctx.fatal("Error: {any}", .{err}),
+        }
     };
 }
 
@@ -758,6 +763,7 @@ fn cmdAddFn(ptr: *anyopaque) !void {
             error.ErrorOpenFile => ctx.fatal("Failed to open file: {s}", .{path}),
             error.NotFileOrDir => ctx.fatal("Not a file or a directory: '{s}'", .{path}),
             error.InvalidTaskFile => ctx.fatal("Not a task file", .{}),
+            // TODO: add better error info. Which task exists
             error.TaskExists => ctx.fatal("Task already exists", .{}),
             else => ctx.fatal("Error: {any}", .{err}),
         }
@@ -869,11 +875,25 @@ inline fn printHelp(ctx: *Ctx) !void {
     try w.interface.flush();
 }
 
+/// Log the raw command line at debug level.
+fn logArgs(gpa: std.mem.Allocator, args: std.process.Args) void {
+    if (comptime !std.log.logEnabled(.debug, std.log.default_log_scope)) return;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var it = args.iterateAllocator(gpa) catch return;
+    defer it.deinit();
+    while (it.next()) |arg| {
+        w.print(" {s}", .{arg}) catch break;
+    }
+    std.log.debug("Run argv:{s}", .{w.buffered()});
+}
+
 /// Handle parsed cli and call the command function.
 pub fn runCmd(
     io: std.Io,
     gpa: std.mem.Allocator,
     env: *std.process.Environ.Map,
+    args: std.process.Args,
     cli: *zcli.Cli,
 ) !void {
     var ctx: Ctx = .{
@@ -893,8 +913,9 @@ pub fn runCmd(
         logger.deinit();
     }
 
+    logArgs(gpa, args);
+
     const cmd = cli.cmd orelse return try printHelp(&ctx);
-    std.log.debug("Run command {s}", .{cmd.name});
 
     const cmdFn = cmd.exec orelse return;
     cmdFn(&ctx) catch |err| {

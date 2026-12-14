@@ -1,0 +1,28 @@
+name: "Sync"
+id: sync
+
+# Task-level sync: applies to every job that runs on a remote runner
+sync:
+  root: "." # Manager-side directory, relative to the task cwd
+  mode: "persistent" # ephemeral (default) | persistent | none
+  direction: "both" # push (default) | pull | both
+  exclude: # Workspace-relative glob patterns to skip
+    - ".zig-cache"
+    - "node_modules"
+
+jobs:
+  build:
+    steps:
+      - command: "zig build"
+    run_on: "remote:runner1"
+  collect:
+    # Job-level sync replaces the task-level one for this job
+    sync:
+      root: "out"
+      direction: "pull" # Pull the files after job completes
+    steps:
+      - command: "./scripts/collect-artifacts.sh"
+    run_on:
+      type: remote
+      name: runner2
+      addr: 127.0.0.1

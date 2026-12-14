@@ -5,6 +5,10 @@ const data = @import("data.zig");
 const snap = @import("tui/snapshot.zig");
 const run = @import("run.zig");
 const remote_agent = @import("remote/remote_agent.zig");
+const remote_manager = @import("remote/remote_manager.zig");
+const task_types = @import("types/task.zig");
+const protocol = @import("remote/protocol.zig");
+const sync = @import("remote/sync.zig");
 const testutil = @import("testing/utils.zig");
 const GenericDiagnostics = @import("diagnostics.zig").GenericDiagnostics;
 const Scheduler = @import("scheduler/scheduler.zig").Scheduler;
@@ -14,10 +18,14 @@ const TaskManager = manager.TaskManager;
 
 const expect = std.testing.expect;
 const expectError = std.testing.expectError;
+const expectEqualStrings = std.testing.expectEqualStrings;
 
 test {
     _ = manager;
     _ = run;
+    _ = @import("remote/glob.zig");
+    _ = @import("remote/workspace.zig");
+    _ = @import("remote/sync.zig");
 }
 
 /// Find a task in the task list snapshot by its id.
@@ -26,6 +34,26 @@ fn findTask(tasks: []snap.UiTaskSnap, task_id: []const u8) ?*snap.UiTaskSnap {
         if (std.mem.eql(u8, task.meta.id, task_id)) return task;
     }
     return null;
+}
+
+/// Wait for a sync progress event in the given phase, skipping the
+/// other events and phases.
+fn waitSyncPhase(
+    events: *testutil.RemoteEventSink,
+    io: std.Io,
+    phase: remote_manager.SyncPhase,
+) !remote_manager.RemoteEvent {
+    var waited: usize = 0;
+    while (true) {
+        while (events.queue.pop()) |event| {
+            const matched = event == .sync_progress and event.sync_progress.phase == phase;
+            if (matched) return event;
+            event.deinit(events.gpa);
+        }
+        try expect(waited < 300);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
 }
 
 test "task_to_yaml_parsed" {
@@ -91,10 +119,10 @@ test "task_to_yaml_parsed" {
 }
 
 test "manager_simple" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task1_file =
         \\ name: task1
@@ -131,10 +159,10 @@ test "manager_simple" {
 }
 
 test "expected_step_exit_code_succeeds" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: expected-exit
@@ -162,10 +190,10 @@ test "expected_step_exit_code_succeeds" {
 }
 
 test "begin_task_while_running" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: task
@@ -223,10 +251,10 @@ test "begin_task_while_running" {
 }
 
 test "force_interrupt" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: task
@@ -258,15 +286,16 @@ test "force_interrupt" {
         .run_finished => |e| try std.testing.expect(e.status == .interrupted),
         .info => |e| gpa.free(e.msg),
         .err => |e| if (e.msg) |m| gpa.free(m),
+        .sync_progress => {},
         .wake => {},
     };
 }
 
 test "complete_tasks" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task1_file =
         \\ name: task1
@@ -329,15 +358,16 @@ test "complete_tasks" {
         },
         .info => |e| gpa.free(e.msg),
         .err => |e| if (e.msg) |m| gpa.free(m),
+        .sync_progress => {},
         .wake => {},
     };
 }
 
 test "remote_job" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: task6
@@ -363,7 +393,7 @@ test "remote_job" {
     try task_manager.startWithOptions(.{ .listen_port = 0 });
 
     var output: std.Io.Writer.Discarding = .init(&.{});
-    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer);
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
     defer agent.deinit();
     try agent.connect(task_manager.remote_manager.getAddress().?);
     var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
@@ -379,10 +409,10 @@ test "remote_job" {
 }
 
 test "remote_job_addr" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: task7
@@ -406,7 +436,7 @@ test "remote_job_addr" {
     try task_manager.startWithOptions(.{ .listen_port = 0 });
 
     var output: std.Io.Writer.Discarding = .init(&.{});
-    var agent = try remote_agent.RemoteAgent.init(io, gpa, "agent", 5, &output.writer);
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "agent", 5, &output.writer, env.data_dir);
     defer agent.deinit();
     try agent.connect(task_manager.remote_manager.getAddress().?);
     var t = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
@@ -422,11 +452,740 @@ test "remote_job_addr" {
     try std.testing.expect(finished.status == .success);
 }
 
+const waitRemoved = testutil.waitRemoved;
+const expectFileStat = testutil.expectFileStat;
+
+/// Content of manifest entry `i` in the multi-page diff test.
+fn pageEntryContent(i: usize, buf: *[64]u8) []const u8 {
+    const size = 1 + i % 64;
+    @memset(buf[0..size], @as(u8, @truncate(i +% 1)));
+    return buf[0..size];
+}
+
+/// Send the manifest page covering `page_paths`.
+fn sendManifestPage(
+    conn: *testutil.AgentConn,
+    job_id: u64,
+    total_entries: u32,
+    first: usize,
+    page_paths: []const []const u8,
+    declared_mtime: i64,
+) !void {
+    const entries = try conn.gpa.alloc(protocol.ManifestEntry, page_paths.len);
+    defer conn.gpa.free(entries);
+    for (entries, page_paths, 0..) |*entry, path, k| {
+        const i = first + k;
+        entry.* = .{
+            .path = path,
+            .size = 1 + i % 64,
+            .mtime_ms = declared_mtime + @as(i64, @intCast(i)),
+        };
+    }
+    try conn.sendManifest(job_id, total_entries, entries);
+}
+
+/// Read the file requests of a manifest page range in declaration
+/// order, skipping every third entry (the stat-matched files).
+fn expectPageFileReqs(
+    conn: *testutil.AgentConn,
+    job_id: u64,
+    paths: []const []const u8,
+    first: usize,
+    end: usize,
+) !void {
+    var i = first;
+    while (i < end) : (i += 1) {
+        if (i % 3 == 0) continue;
+        try conn.expectFileReq(job_id, paths[i]);
+    }
+}
+
+test "remote_sync_agent_transfer" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    const job_id: u64 = 1;
+    try conn.sendSyncBegin(job_id, "sync-agent", "build", .ephemeral, &.{});
+    try conn.sendFile(job_id, "marker.txt", "hello\n");
+
+    // The job arrives before the transfer is committed: the agent must hold
+    // it and only run it after `sync_end`.
+    const steps = [_]task_types.Step{.{ .command = .{
+        .value = "grep -q hello marker.txt",
+    } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id,
+        .task_id = "sync-agent",
+        .job_name = "build",
+        .workspace = .ephemeral,
+        .steps = .fromSlice(&steps),
+    } });
+
+    try conn.sendManifest(job_id, 1, &.{
+        .{ .path = "marker.txt", .size = 6, .mtime_ms = 0 },
+    });
+    try conn.send(.{ .sync_end = .{ .job_id = job_id } });
+
+    try conn.expectSyncAck(job_id, true);
+    try conn.expectJobFinish(job_id, true);
+
+    // The ephemeral staging workspace is removed once the job has finished.
+    const staging = try env.stagingPath("sync-agent", "build", 1);
+    defer gpa.free(staging);
+    try waitRemoved(io, staging);
+
+    const bad_id: u64 = 2;
+    try conn.sendSyncBegin(bad_id, "sync-agent", "build", .ephemeral, &.{});
+    // The job arrives while the transfer is still in flight.
+    try conn.send(.{ .run_job = .{
+        .job_id = bad_id,
+        .task_id = "sync-agent",
+        .job_name = "build",
+        .workspace = .ephemeral,
+        .steps = .fromSlice(&steps),
+    } });
+    try conn.send(.{ .file_chunk = .{
+        .job_id = bad_id,
+        .path = "../evil.txt",
+        .offset = 0,
+        .data = "nope",
+    } });
+    try conn.send(.{ .sync_end = .{ .job_id = bad_id } });
+
+    try conn.expectSyncAck(bad_id, false);
+
+    const bad_staging = try env.stagingPath("sync-agent", "build", 2);
+    defer gpa.free(bad_staging);
+    try waitRemoved(io, bad_staging);
+    const job_dir = std.fs.path.dirname(bad_staging) orelse unreachable;
+    const escaped = try std.fs.path.join(gpa, &.{ job_dir, "evil.txt" });
+    defer gpa.free(escaped);
+    try testutil.expectPathMissing(io, escaped);
+
+    // A job dispatched after its transfer already failed is dropped
+    const drop_id: u64 = 3;
+    try conn.sendSyncBegin(drop_id, "sync-agent", "build", .ephemeral, &.{});
+    try conn.send(.{ .file_chunk = .{
+        .job_id = drop_id,
+        .path = "../evil.txt",
+        .offset = 0,
+        .data = "nope",
+    } });
+    try conn.send(.{ .run_job = .{
+        .job_id = drop_id,
+        .task_id = "sync-agent",
+        .job_name = "build",
+        .workspace = .ephemeral,
+        .steps = .fromSlice(&steps),
+    } });
+    try conn.send(.{ .sync_end = .{ .job_id = drop_id } });
+
+    try conn.expectSyncAck(drop_id, false);
+
+    const probe_id: u64 = 4;
+    try conn.sendSyncBegin(probe_id, "sync-agent", "build", .ephemeral, &.{});
+    try conn.sendManifest(probe_id, 0, &.{});
+    try conn.send(.{ .sync_end = .{ .job_id = probe_id } });
+
+    try conn.expectSyncAck(probe_id, true);
+}
+
+test "remote_sync_persistent_agent_transfer" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    const task_id = "persist-agent";
+    const job_name = "build";
+    const declared_mtime: i64 = 1_700_000_000_000;
+    const ws_root = try env.workspacePath(task_id, job_name);
+    defer gpa.free(ws_root);
+
+    // First transfer: a full resend into the empty workspace
+    const job_id: u64 = 100;
+    try conn.sendSyncBegin(job_id, task_id, job_name, .persistent, &.{"node_modules"});
+    try conn.sendManifest(job_id, 2, &.{
+        .{ .path = "a.txt", .size = 2, .mtime_ms = declared_mtime, .permissions = 0o644 },
+        .{ .path = "b.txt", .size = 3, .mtime_ms = declared_mtime, .permissions = 0o644 },
+    });
+
+    // Both files are missing locally, so both are requested.
+    const req_a = try conn.expectNextMsg(.file_req);
+    defer req_a.deinit();
+    try expect(req_a.msg.file_req.job_id == job_id);
+    try expectEqualStrings("a.txt", req_a.msg.file_req.path);
+    try expect(req_a.msg.file_req.offset == 0);
+    try conn.expectFileReq(job_id, "b.txt");
+
+    // Serve the requests, then wait for the agent ack
+    try conn.sendFile(job_id, "a.txt", "hi");
+    try conn.sendFile(job_id, "b.txt", "abc");
+    try conn.expectSyncAck(job_id, true);
+
+    // The held job is released by the completion and runs in the
+    // persistent workspace root.
+    const steps = [_]task_types.Step{.{ .command = .{
+        .value = "cat a.txt b.txt",
+    } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .persistent,
+        .steps = .fromSlice(&steps),
+    } });
+    try conn.expectJobFinish(job_id, true);
+
+    // The workspace root is reused
+    try expectFileStat(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
+
+    // Job-created files that the manager does not declare. `stale.txt`
+    // must be deleted by the second transfer's commit.
+    const stale_path = try std.fs.path.join(gpa, &.{ ws_root, "stale.txt" });
+    defer gpa.free(stale_path);
+    try testutil.writeFileInDir(io, std.Io.Dir.cwd(), stale_path, "");
+    // The excluded tree must survive the delete pass.
+    const dep_path = try std.fs.path.join(gpa, &.{ ws_root, "node_modules", "dep.txt" });
+    defer gpa.free(dep_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(dep_path).?);
+    try testutil.writeFileInDir(io, std.Io.Dir.cwd(), dep_path, "");
+
+    // Second transfer: a.txt stat-matches and is skipped. Only the new
+    // file is requested.
+    const job_id2: u64 = 101;
+    try conn.sendSyncBegin(job_id2, task_id, job_name, .persistent, &.{"node_modules"});
+    try conn.sendManifest(job_id2, 2, &.{
+        .{ .path = "a.txt", .size = 2, .mtime_ms = declared_mtime, .permissions = 0o644 },
+        .{ .path = "new.txt", .size = 4, .mtime_ms = declared_mtime + 1, .permissions = 0o644 },
+    });
+
+    try conn.expectFileReq(job_id2, "new.txt");
+    try conn.sendFile(job_id2, "new.txt", "data");
+    try conn.expectSyncAck(job_id2, true);
+
+    // a.txt was not re-transferred, the undeclared file was deleted and
+    // the excluded tree survived.
+    try expectFileStat(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
+    try testutil.expectPathMissing(io, stale_path);
+    const dep_content = try std.Io.Dir.cwd().readFileAlloc(io, dep_path, gpa, .unlimited);
+    defer gpa.free(dep_content);
+    try expectEqualStrings("", dep_content);
+    try expectFileStat(io, gpa, ws_root, "new.txt", "data", declared_mtime + 1);
+}
+
+test "remote_sync_persistent_abort_recovers_on_next_run" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+
+    const task_id = "abort-agent";
+    const job_name = "build";
+    const declared_mtime: i64 = 1_700_000_000_000;
+    const ws_root = try env.workspacePath(task_id, job_name);
+    defer gpa.free(ws_root);
+    const manifest = [_]protocol.ManifestEntry{
+        .{ .path = "a.txt", .size = 2, .mtime_ms = declared_mtime },
+        .{ .path = "b.txt", .size = 3, .mtime_ms = declared_mtime },
+    };
+
+    // Phase 1: the transfer is interrupted after one file was published
+    // and one partial chunk of the next was received.
+    const job_id: u64 = 300;
+    {
+        const conn = try fx.acceptConn();
+        defer conn.deinit();
+
+        try conn.sendSyncBegin(job_id, task_id, job_name, .persistent, &.{});
+        try conn.sendManifest(job_id, manifest.len, &manifest);
+
+        try conn.expectFileReqs(job_id, &.{ "a.txt", "b.txt" });
+
+        // a.txt is served fully and published; b.txt only receives one
+        // chunk, leaving its atomic-write temp behind.
+        try conn.sendFile(job_id, "a.txt", "hi");
+        try conn.send(.{ .file_chunk = .{
+            .job_id = job_id,
+            .path = "b.txt",
+            .offset = 0,
+            .data = "par",
+        } });
+
+        // Drop the connection mid-transfer
+        conn.close();
+    }
+
+    // The agent reconnects. The dropped connection's transfer state is
+    // reset before the register frame goes out.
+    const conn2 = try fx.acceptConn();
+    defer conn2.deinit();
+
+    // The published file survived the abort. The unfinished target and
+    // its temp did not.
+    const a_path = try std.fs.path.join(gpa, &.{ ws_root, "a.txt" });
+    defer gpa.free(a_path);
+    const a_content = try std.Io.Dir.cwd().readFileAlloc(io, a_path, gpa, .unlimited);
+    defer gpa.free(a_content);
+    try expectEqualStrings("hi", a_content);
+    const temp_path = try std.fs.path.join(gpa, &.{ ws_root, ".ztask-partial-b.txt.tmp" });
+    defer gpa.free(temp_path);
+    try testutil.expectPathMissing(io, temp_path);
+    const b_path = try std.fs.path.join(gpa, &.{ ws_root, "b.txt" });
+    defer gpa.free(b_path);
+    try testutil.expectPathMissing(io, b_path);
+
+    // Phase 2: the next run re-requests both files. a.txt was published
+    // without its declared mtime (the commit never ran) and b.txt is
+    // missing entirely.
+    const job_id2: u64 = 301;
+    try conn2.sendSyncBegin(job_id2, task_id, job_name, .persistent, &.{});
+    try conn2.sendManifest(job_id2, manifest.len, &manifest);
+    try conn2.expectFileReqs(job_id2, &.{ "a.txt", "b.txt" });
+    try conn2.sendFile(job_id2, "a.txt", "hi");
+    try conn2.sendFile(job_id2, "b.txt", "abc");
+    try conn2.expectSyncAck(job_id2, true);
+
+    // The committed transfer applied the declared mtimes.
+    try expectFileStat(io, gpa, ws_root, "a.txt", "hi", declared_mtime);
+    try expectFileStat(io, gpa, ws_root, "b.txt", "abc", declared_mtime);
+}
+
+test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+
+    const task_id = "pull-agent";
+    const job_name = "build";
+    const declared_mtime: i64 = 1_700_000_000_000;
+    const ws_root = try env.workspacePath(task_id, job_name);
+    defer gpa.free(ws_root);
+
+    // The persistent workspace the pull serves from
+    try std.Io.Dir.cwd().createDirPath(io, ws_root);
+    var ws_dir = try sync.fs.Directory.init(io, gpa, ws_root);
+    defer ws_dir.deinit();
+    var file = try ws_dir.openWrite("out.txt");
+    defer file.deinit();
+    try file.writeAt(0, "output");
+    try file.finish(0o644);
+    try ws_dir.setMtime("out.txt", declared_mtime);
+
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    const job_id: u64 = 500;
+
+    // TODO: run is needed before doing a pull sync sync.
+    // The job needs to be retained on the agent before sync.
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .ephemeral,
+        .steps = .empty,
+        .sync = .pull,
+        .post_pull = true,
+    } });
+    (try conn.expectNextMsg(.job_start)).deinit();
+    (try conn.expectNextMsg(.job_finish)).deinit();
+
+    // The pull's producer queues the manifest, then serves the file
+    // requested by the manager.
+    try conn.send(.{ .sync_begin = .{
+        .job_id = job_id,
+        .task_id = task_id,
+        .job_name = job_name,
+        .mode = .persistent,
+        .direction = .pull,
+        .exclude = .{},
+    } });
+    const manifest = try conn.expectNextMsg(.manifest);
+    defer manifest.deinit();
+    try expect(manifest.msg.manifest.job_id == job_id);
+    try expect(manifest.msg.manifest.total_entries == 1);
+
+    try conn.send(.{ .file_req = .{
+        .job_id = job_id,
+        .path = "out.txt",
+        .offset = 0,
+    } });
+    const chunk = try conn.expectNextMsg(.file_chunk);
+    defer chunk.deinit();
+    try expectEqualStrings("out.txt", chunk.msg.file_chunk.path);
+    const done = try conn.expectNextMsg(.file_done);
+    defer done.deinit();
+    try expectEqualStrings("out.txt", done.msg.file_done.path);
+
+    // Drop the connection mid-transfer. The agent must stop the pull's
+    // producer and free the transfer with the dying connection,
+    // leaving the persistent workspace untouched.
+    conn.close();
+
+    var waited: usize = 0;
+    while (fx.agent.syncs.count() != 0) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    try testutil.expectFileStat(io, gpa, ws_root, "out.txt", "output", declared_mtime);
+
+    // The reconnect is clean: a fresh pull over the new connection
+    // serves the file again and the manager settles it with sync_end.
+    const conn2 = try fx.acceptConn();
+    defer conn2.deinit();
+
+    const job_id2: u64 = 501;
+
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id2,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .persistent,
+        .steps = .empty,
+        .sync = .pull,
+        .post_pull = true,
+    } });
+    (try conn.expectNextMsg(.job_start)).deinit();
+    (try conn.expectNextMsg(.job_finish)).deinit();
+
+    try conn2.send(.{ .sync_begin = .{
+        .job_id = job_id2,
+        .task_id = task_id,
+        .job_name = job_name,
+        .mode = .persistent,
+        .direction = .pull,
+        .exclude = .{},
+    } });
+    const manifest2 = try conn2.expectNextMsg(.manifest);
+    defer manifest2.deinit();
+
+    try conn2.send(.{ .file_req = .{
+        .job_id = job_id2,
+        .path = "out.txt",
+        .offset = 0,
+    } });
+    const chunk2 = try conn2.expectNextMsg(.file_chunk);
+    defer chunk2.deinit();
+    const done2 = try conn2.expectNextMsg(.file_done);
+    defer done2.deinit();
+
+    try conn2.send(.{ .sync_end = .{ .job_id = job_id2 } });
+    try conn2.send(.{ .release_job = .{ .job_id = job_id2 } });
+
+    // TODO: extract a reusable helper util waitAgentIdle
+    waited = 0;
+    while (fx.agent.jobs.count() != 0) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    try expect(fx.agent.isIdle());
+}
+
+test "remote_sync_ephemeral_pull_lifecycle" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    const task_id = "pull-agent";
+    const job_name = "build";
+
+    const write_steps = [_]task_types.Step{.{ .command = .{
+        .value = "dd if=/dev/zero of=out.txt bs=8 count=1",
+    } }};
+
+    // A pull while its job is still running is rejected. The run takes
+    // a write step plus one second, so the guard has time to be hit.
+    const slow_steps = [_]task_types.Step{
+        .{ .command = .{ .value = "dd if=/dev/zero of=out.txt bs=8 count=1" } },
+        .{ .command = .{ .value = "sleep 1" } },
+    };
+    try conn.send(.{ .run_job = .{
+        .job_id = 600,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .ephemeral,
+        .sync = .pull,
+        .steps = .fromSlice(&slow_steps),
+        .post_pull = true,
+    } });
+    const started = try conn.expectNextMsg(.job_start);
+    defer started.deinit();
+    try expect(started.msg.job_start.job_id == 600);
+
+    try conn.send(.{ .sync_begin = .{
+        .job_id = 600,
+        .task_id = task_id,
+        .job_name = job_name,
+        .mode = .ephemeral,
+        .direction = .pull,
+        .exclude = .{},
+    } });
+    try conn.expectSyncAck(600, false);
+
+    // The finished run keeps its staging for the collection
+    try conn.expectJobFinish(600, true);
+    const staging0 = try env.stagingPath(task_id, job_name, 600);
+    defer gpa.free(staging0);
+    try std.Io.sleep(io, .fromNanoseconds(50 * std.time.ns_per_ms), .awake);
+    _ = try std.Io.Dir.cwd().statFile(io, staging0, .{});
+
+    // The pull serves the finished run's outputs
+    try conn.send(.{ .sync_begin = .{
+        .job_id = 600,
+        .task_id = task_id,
+        .job_name = job_name,
+        .mode = .ephemeral,
+        .direction = .pull,
+        .exclude = .{},
+    } });
+    const manifest = try conn.expectNextMsg(.manifest);
+    defer manifest.deinit();
+    try expect(manifest.msg.manifest.job_id == 600);
+    try expect(manifest.msg.manifest.total_entries == 1);
+
+    try conn.send(.{ .file_req = .{
+        .job_id = 600,
+        .path = "out.txt",
+        .offset = 0,
+    } });
+    const chunk = try conn.expectNextMsg(.file_chunk);
+    defer chunk.deinit();
+    try expectEqualStrings("out.txt", chunk.msg.file_chunk.path);
+    const done = try conn.expectNextMsg(.file_done);
+    defer done.deinit();
+    try expectEqualStrings("out.txt", done.msg.file_done.path);
+
+    // The settled collection frees the retained workspace
+    try conn.send(.{ .sync_end = .{ .job_id = 600 } });
+    try conn.send(.{ .release_job = .{ .job_id = 600 } });
+    try testutil.waitRemoved(io, staging0);
+
+    // A held run cancelled before its pull starts is released too
+    try conn.send(.{ .run_job = .{
+        .job_id = 601,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .ephemeral,
+        .sync = .pull,
+        .steps = .fromSlice(&write_steps),
+    } });
+    try conn.expectJobFinish(601, true);
+
+    const staging1 = try env.stagingPath(task_id, job_name, 601);
+    defer gpa.free(staging1);
+    try conn.send(.{ .release_job = .{ .job_id = 601 } });
+    try testutil.waitRemoved(io, staging1);
+
+    // A failed run is never retained: its staging dies with the result
+    const fail_steps = [_]task_types.Step{.{ .command = .{ .value = "false" } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = 602,
+        .task_id = task_id,
+        .job_name = job_name,
+        .workspace = .ephemeral,
+        .sync = .pull,
+        .steps = .fromSlice(&fail_steps),
+    } });
+    try conn.expectJobFinish(602, false);
+
+    const staging2 = try env.stagingPath(task_id, job_name, 602);
+    defer gpa.free(staging2);
+    try conn.send(.{ .release_job = .{ .job_id = 602 } });
+    try testutil.waitRemoved(io, staging2);
+
+    var waited: usize = 0;
+    while (!fx.agent.isIdle()) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+}
+
+test "remote_sync_persistent_multi_page_diff" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    const task_id = "pages-agent";
+    const job_name = "build";
+    const declared_mtime: i64 = 1_700_000_000_000;
+    const total: usize = 3000;
+    const page_len: usize = 1000;
+
+    const path_chars = try gpa.alloc(u8, total * 12);
+    defer gpa.free(path_chars);
+    const paths = try gpa.alloc([]const u8, total);
+    defer gpa.free(paths);
+    for (0..total) |i| {
+        paths[i] = try std.fmt.bufPrint(
+            path_chars[i * 12 ..][0..12],
+            "f{d:0>6}.bin",
+            .{i},
+        );
+    }
+
+    // Every third file already stat-matches on the agent: the per-page
+    // diff must skip it while requesting the rest.
+    const ws_root = try env.workspacePath(task_id, job_name);
+    defer gpa.free(ws_root);
+    try std.Io.Dir.cwd().createDirPath(io, ws_root);
+    var ws_dir = try sync.fs.Directory.init(io, gpa, ws_root);
+    defer ws_dir.deinit();
+    var content_buf: [64]u8 = undefined;
+    for (0..total) |i| {
+        if (i % 3 != 0) continue;
+        var file = try ws_dir.openWrite(paths[i]);
+        defer file.deinit();
+        try file.writeAt(0, pageEntryContent(i, &content_buf));
+        try file.finish(0o644);
+        try ws_dir.setMtime(paths[i], declared_mtime + @as(i64, @intCast(i)));
+    }
+
+    const job_id: u64 = 400;
+    try conn.sendSyncBegin(job_id, task_id, job_name, .persistent, &.{});
+
+    // Send only the first page: the agent diffs it and pipelines its
+    // file requests before the rest of the manifest exists.
+    try sendManifestPage(conn, job_id, total, 0, paths[0..page_len], declared_mtime);
+    try expectPageFileReqs(conn, job_id, paths, 0, page_len);
+
+    // The remaining pages, then the rest of the requests in order.
+    try sendManifestPage(
+        conn,
+        job_id,
+        total,
+        page_len,
+        paths[page_len .. 2 * page_len],
+        declared_mtime,
+    );
+    try sendManifestPage(
+        conn,
+        job_id,
+        total,
+        2 * page_len,
+        paths[2 * page_len ..],
+        declared_mtime,
+    );
+    try expectPageFileReqs(conn, job_id, paths, page_len, total);
+
+    // Serve every requested file.
+    for (0..total) |i| {
+        if (i % 3 == 0) continue;
+        try conn.sendFile(job_id, paths[i], pageEntryContent(i, &content_buf));
+    }
+
+    try conn.expectSyncAck(job_id, true);
+
+    // A stat-matched file was left untouched, received files carry the
+    // declared content and mtime.
+    try expectFileStat(io, gpa, ws_root, paths[0], pageEntryContent(0, &content_buf), declared_mtime);
+    try expectFileStat(io, gpa, ws_root, paths[1], pageEntryContent(1, &content_buf), declared_mtime + 1);
+    try expectFileStat(
+        io,
+        gpa,
+        ws_root,
+        paths[total - 1],
+        pageEntryContent(total - 1, &content_buf),
+        declared_mtime + @as(i64, @intCast(total - 1)),
+    );
+}
+
+test "remote_job_uses_empty_workspace" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    const job_id: u64 = 5;
+    const steps = [_]task_types.Step{.{ .command = .{ .value = "pwd" } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = job_id,
+        .task_id = "empty-ws",
+        .job_name = "jobA",
+        .workspace = .none,
+        .steps = .fromSlice(&steps),
+    } });
+
+    const workspace = try env.stagingPath("empty-ws", "jobA", 5);
+    defer gpa.free(workspace);
+
+    var got_output: std.ArrayListUnmanaged(u8) = .empty;
+    defer got_output.deinit(gpa);
+    var finish: protocol.JobEndMsg = undefined;
+    while (true) {
+        const frame = try conn.reader.readNextFrame();
+        const msg = try protocol.Msg.parse(frame);
+        switch (msg) {
+            .job_log => |m| try got_output.appendSlice(gpa, m.data),
+            .job_finish => |m| {
+                finish = m;
+                break;
+            },
+            else => {},
+        }
+    }
+    try expect(finish.job_id == job_id);
+    try expect(finish.success);
+    try expect(std.mem.indexOf(u8, got_output.items, workspace) != null);
+
+    try waitRemoved(io, workspace);
+
+    // An invalid job name is failed
+    const bad_id: u64 = 6;
+    try conn.send(.{ .run_job = .{
+        .job_id = bad_id,
+        .task_id = "empty-ws",
+        .job_name = "bad/name",
+        .workspace = .none,
+        .steps = .fromSlice(&steps),
+    } });
+    try conn.expectJobFinish(bad_id, false);
+}
+
 test "remote_dispatch_survives_task_unload" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: unload-remote
@@ -456,11 +1215,685 @@ test "remote_dispatch_survives_task_unload" {
     try std.Io.sleep(io, .fromMilliseconds(50), .awake);
 }
 
+test "remote_job_with_sync" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // Source workspace with one file
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", "world");
+    defer gpa.free(source_root);
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(remote.getAddress().?);
+    var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+
+    // Wait for the agent to register
+    try testutil.waitAgentRegistered(io, remote);
+
+    const steps = [_]task_types.Step{.{ .command = .{ .value = "test -f hello.txt" } }};
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+
+    const dispatch_id = try remote.pushDispatch(
+        "sync-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = source_root, .mode = .ephemeral, .direction = .push },
+    );
+
+    var finished = try events.waitJobFinished(io);
+    defer finished.deinit(gpa);
+    try expect(finished.job_finished.success);
+    try expect(finished.job_finished.result.err == null);
+    try expect(finished.job_finished.dispatch_id == dispatch_id);
+
+    // A missing source root fails before any transfer traffic
+    const missing = try std.fs.path.join(gpa, &.{ env.path, "missing" });
+    defer gpa.free(missing);
+    _ = try remote.pushDispatch(
+        "sync-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = missing, .mode = .ephemeral, .direction = .push },
+    );
+    var failed = try events.waitJobFinished(io);
+    defer failed.deinit(gpa);
+    try expect(failed.job_finished.result.err != null);
+    try expect(failed.job_finished.result.err.? == error.SyncFailed);
+
+    agent.stop();
+    agent_thread.join();
+
+    try expect(agent.isIdle());
+}
+
+test "remote_sync_persistent_interrupted_by_disconnect" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // Source workspace with two files
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", "world");
+    defer gpa.free(source_root);
+    try testutil.writeFileInDir(io, tmp.dir, "other.txt", "data");
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    // The agent registers but never runs its loop: the sync_begin it is
+    // sent is never processed, so the transfer cannot complete.
+    try agent.connect(remote.getAddress().?);
+    try testutil.waitAgentRegistered(io, remote);
+
+    const steps = [_]task_types.Step{.{ .command = .{ .value = "test -f hello.txt" } }};
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+    const dispatch_id = try remote.pushDispatch(
+        "interrupted-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = source_root, .mode = .persistent, .direction = .push },
+    );
+
+    // The transfer is tracked and started
+    const started = try events.waitSyncProgress(io);
+    defer started.deinit(gpa);
+    try expect(started.sync_progress.phase == .started);
+    try expect(started.sync_progress.dispatch_id == dispatch_id);
+    try expect(started.sync_progress.mode == .persistent);
+    try expect(started.sync_progress.direction == .push);
+
+    // Drop the agent mid-transfer
+    agent.stop();
+
+    // The terminal sync event precedes the job result. Both report the
+    // interrupted transfer and no job ever ran.
+    var saw_failed_sync = false;
+    var saw_failed_result = false;
+    var fail_waited: usize = 0;
+    drain: while (true) {
+        while (events.queue.pop()) |event| {
+            defer event.deinit(gpa);
+            switch (event) {
+                .sync_progress => |p| {
+                    if (p.phase == .failed) saw_failed_sync = true;
+                },
+                .job_finished => |f| {
+                    try expect(f.dispatch_id == dispatch_id);
+                    try expect(!f.success);
+                    try expect(f.result.err != null);
+                    // The job never ran: the interrupted sync reports
+                    // SyncFailed, not a dead runner.
+                    try expect(f.result.err.? == error.SyncFailed);
+                    try expectEqualStrings(
+                        "Remote runner disconnected during the workspace transfer",
+                        f.result.msg.?,
+                    );
+                    saw_failed_result = true;
+                    break :drain;
+                },
+                else => {},
+            }
+        }
+        try expect(fail_waited < 300);
+        fail_waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    try expect(saw_failed_sync);
+    try expect(saw_failed_result);
+    try expect(remote.syncs.count() == 0);
+    try expect(remote.dispatched_jobs.count() == 0);
+
+    // A fresh agent recovers: the next dispatch syncs the workspace and
+    // runs the job.
+    var output2: std.Io.Writer.Discarding = .init(&.{});
+    var agent2 = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output2.writer, env.data_dir);
+    defer agent2.deinit();
+    try agent2.connect(remote.getAddress().?);
+    var agent2_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent2});
+
+    const dispatch2 = try remote.pushDispatch(
+        "interrupted-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = source_root, .mode = .persistent, .direction = .push },
+    );
+    var finished = try events.waitJobFinished(io);
+    defer finished.deinit(gpa);
+    try expect(finished.job_finished.success);
+    try expect(finished.job_finished.dispatch_id == dispatch2);
+
+    agent2.stop();
+    agent2_thread.join();
+    try expect(agent2.isIdle());
+}
+
+test "remote_sync_pull_collects_job_outputs" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // The push-seeded agent workspace content
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", "world");
+    defer gpa.free(source_root);
+
+    // The pull destination holds an unrelated local file
+    const dest_root = try std.fs.path.join(gpa, &.{ env.path, "pulled" });
+    defer gpa.free(dest_root);
+    try std.Io.Dir.cwd().createDirPath(io, dest_root);
+    const local_path = try std.fs.path.join(gpa, &.{ dest_root, "local.txt" });
+    defer gpa.free(local_path);
+    try data.writeFile(io, local_path, "mine", .{ .truncate = true });
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(remote.getAddress().?);
+    var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+
+    try testutil.waitAgentRegistered(io, remote);
+
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+
+    // Seed the persistent agent workspace with a push
+    const seed_steps = [_]task_types.Step{.{ .command = .{ .value = "test -f hello.txt" } }};
+    _ = try remote.pushDispatch(
+        "collect-task",
+        "build",
+        agent_spec,
+        &seed_steps,
+        .{ .root = source_root, .mode = .persistent, .direction = .push },
+    );
+    var seeded = try events.waitJobFinished(io);
+    defer seeded.deinit(gpa);
+    try expect(seeded.job_finished.success);
+    // Drop the seed run's sync events so the pull's are read fresh
+    while (events.queue.pop()) |event| event.deinit(gpa);
+
+    // The pull runs the job right away and collects its outputs
+    const pull_steps = [_]task_types.Step{.{ .command = .{ .value = "cp hello.txt out.txt" } }};
+    const dispatch1 = try remote.pushDispatch(
+        "collect-task",
+        "build",
+        agent_spec,
+        &pull_steps,
+        .{ .root = dest_root, .mode = .persistent, .direction = .pull },
+    );
+    var ran1 = try events.waitJobFinished(io);
+    defer ran1.deinit(gpa);
+    try expect(ran1.job_finished.success);
+    try expect(ran1.job_finished.dispatch_id == dispatch1);
+
+    var pulled1 = try waitSyncPhase(&events, io, .finished);
+    defer pulled1.deinit(gpa);
+    try expect(pulled1.sync_progress.direction == .pull);
+    try expect(pulled1.sync_progress.mode == .persistent);
+    // Both the seeded file and the new output are missing locally
+    try expect(pulled1.sync_progress.files_done == 2);
+    try expect(pulled1.sync_progress.files_total == 2);
+
+    // The output was collected and the unrelated file survived
+    const out_path = try std.fs.path.join(gpa, &.{ dest_root, "out.txt" });
+    defer gpa.free(out_path);
+    const out = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
+    defer gpa.free(out);
+    try expectEqualStrings("world", out);
+    const local = try std.Io.Dir.cwd().readFileAlloc(io, local_path, gpa, .unlimited);
+    defer gpa.free(local);
+    try expectEqualStrings("mine", local);
+
+    // The second run only transfers what changed: the untouched
+    // output stat-matches and is skipped
+    const pull_steps2 = [_]task_types.Step{.{ .command = .{ .value = "cp hello.txt out2.txt" } }};
+    const dispatch2 = try remote.pushDispatch(
+        "collect-task",
+        "build",
+        agent_spec,
+        &pull_steps2,
+        .{ .root = dest_root, .mode = .persistent, .direction = .pull },
+    );
+    var ran2 = try events.waitJobFinished(io);
+    defer ran2.deinit(gpa);
+    try expect(ran2.job_finished.success);
+    try expect(ran2.job_finished.dispatch_id == dispatch2);
+
+    var pulled2 = try waitSyncPhase(&events, io, .finished);
+    defer pulled2.deinit(gpa);
+    try expect(pulled2.sync_progress.direction == .pull);
+    // Three files declared, one received: the unchanged seeded and
+    // previously collected files stat-matched and were skipped
+    try expect(pulled2.sync_progress.files_done == 1);
+    try expect(pulled2.sync_progress.files_total == 3);
+
+    const out2_path = try std.fs.path.join(gpa, &.{ dest_root, "out2.txt" });
+    defer gpa.free(out2_path);
+    const out2 = try std.Io.Dir.cwd().readFileAlloc(io, out2_path, gpa, .unlimited);
+    defer gpa.free(out2);
+    try expectEqualStrings("world", out2);
+    const out_again = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
+    defer gpa.free(out_again);
+    try expectEqualStrings("world", out_again);
+
+    var waited: usize = 0;
+    while (!agent.isIdle()) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    agent.stop();
+    agent_thread.join();
+    try expect(agent.isIdle());
+    try expect(remote.syncs.count() == 0);
+    try expect(remote.dispatched_jobs.count() == 0);
+}
+
+test "remote_sync_both_pushes_runs_and_pulls" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // The local root is the push source and the pull destination
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", "world");
+    defer gpa.free(root);
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(remote.getAddress().?);
+    var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+
+    try testutil.waitAgentRegistered(io, remote);
+
+    const steps = [_]task_types.Step{
+        .{ .command = .{ .value = "test -f hello.txt" } },
+        .{ .command = .{ .value = "cp hello.txt out.txt" } },
+    };
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+
+    const dispatch_id = try remote.pushDispatch(
+        "both-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = root, .mode = .ephemeral, .direction = .both },
+    );
+
+    // The push leg runs first
+    var pushed = try waitSyncPhase(&events, io, .started);
+    defer pushed.deinit(gpa);
+    try expect(pushed.sync_progress.direction == .push);
+    try expect(pushed.sync_progress.dispatch_id == dispatch_id);
+
+    var push_done = try waitSyncPhase(&events, io, .finished);
+    defer push_done.deinit(gpa);
+    try expect(push_done.sync_progress.direction == .push);
+    try expect(push_done.sync_progress.files_done == 1);
+
+    // The job runs in the pushed workspace
+    var finished = try events.waitJobFinished(io);
+    defer finished.deinit(gpa);
+    try expect(finished.job_finished.success);
+    try expect(finished.job_finished.dispatch_id == dispatch_id);
+
+    // The pull leg collects the results afterwards
+    var pulled = try waitSyncPhase(&events, io, .started);
+    defer pulled.deinit(gpa);
+    try expect(pulled.sync_progress.direction == .pull);
+    try expect(pulled.sync_progress.dispatch_id == dispatch_id);
+
+    var pull_done = try waitSyncPhase(&events, io, .finished);
+    defer pull_done.deinit(gpa);
+    try expect(pull_done.sync_progress.direction == .pull);
+    // Two files declared, one received: the pushed input stat-matches
+    // the local copy and is skipped, only the output is collected
+    try expect(pull_done.sync_progress.files_done == 1);
+    try expect(pull_done.sync_progress.files_total == 2);
+
+    // Both the pushed input and the produced output landed locally
+    const out_path = try std.fs.path.join(gpa, &.{ root, "out.txt" });
+    defer gpa.free(out_path);
+    const out = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
+    defer gpa.free(out);
+    try expectEqualStrings("world", out);
+    const hello_path = try std.fs.path.join(gpa, &.{ root, "hello.txt" });
+    defer gpa.free(hello_path);
+    const hello = try std.Io.Dir.cwd().readFileAlloc(io, hello_path, gpa, .unlimited);
+    defer gpa.free(hello);
+    try expectEqualStrings("world", hello);
+
+    // The run's staging workspace died with the settled collection
+    const staging = try env.stagingPath("both-task", "build", dispatch_id);
+    defer gpa.free(staging);
+    try testutil.waitRemoved(io, staging);
+
+    var waited: usize = 0;
+    while (!agent.isIdle()) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    agent.stop();
+    agent_thread.join();
+    try expect(agent.isIdle());
+    try expect(remote.syncs.count() == 0);
+    try expect(remote.dispatched_jobs.count() == 0);
+}
+
+test "remote_sync_both_skips_pull_on_failure" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // The local root is the push source and the pull destination
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", "world");
+    defer gpa.free(root);
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(remote.getAddress().?);
+    var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+
+    try testutil.waitAgentRegistered(io, remote);
+
+    // The run produces an output and then fails
+    const steps = [_]task_types.Step{
+        .{ .command = .{ .value = "cp hello.txt out.txt" } },
+        .{ .command = .{ .value = "false" } },
+    };
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+    _ = try remote.pushDispatch(
+        "both-fail-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = root, .mode = .ephemeral, .direction = .both },
+    );
+
+    // The push leg runs and finishes before the job runs
+    var pushed = try waitSyncPhase(&events, io, .started);
+    defer pushed.deinit(gpa);
+    try expect(pushed.sync_progress.direction == .push);
+
+    var push_done = try waitSyncPhase(&events, io, .finished);
+    defer push_done.deinit(gpa);
+    try expect(push_done.sync_progress.direction == .push);
+
+    var finished = try events.waitJobFinished(io);
+    defer finished.deinit(gpa);
+    try expect(!finished.job_finished.success);
+
+    // No pull ever starts for a failed run: drain the queue for a
+    // while and assert no pull event shows up
+    var waited: usize = 0;
+    while (waited < 20) : (waited += 1) {
+        while (events.queue.pop()) |event| {
+            defer event.deinit(gpa);
+            if (event != .sync_progress) continue;
+            try expect(event.sync_progress.direction != .pull);
+        }
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+
+    // The produced output was never collected
+    const out_path = try std.fs.path.join(gpa, &.{ root, "out.txt" });
+    defer gpa.free(out_path);
+    try expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, out_path, .{}));
+
+    agent.stop();
+    agent_thread.join();
+    try expect(agent.isIdle());
+    try expect(remote.syncs.count() == 0);
+    try expect(remote.dispatched_jobs.count() == 0);
+}
+
+test "remote_sync_ephemeral_pull_collects_and_deletes_staging" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // The pull destination holds an unrelated local file
+    const dest_root = try std.fs.path.join(gpa, &.{ env.path, "pulled" });
+    defer gpa.free(dest_root);
+    try std.Io.Dir.cwd().createDirPath(io, dest_root);
+    const local_path = try std.fs.path.join(gpa, &.{ dest_root, "local.txt" });
+    defer gpa.free(local_path);
+    try data.writeFile(io, local_path, "mine", .{ .truncate = true });
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(remote.getAddress().?);
+    var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+
+    try testutil.waitAgentRegistered(io, remote);
+
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+    const steps = [_]task_types.Step{.{ .command = .{
+        .value = "dd if=/dev/zero of=out.txt bs=8 count=1",
+    } }};
+
+    // The ephemeral run stages a fresh workspace, produces an output
+    // and the pull collects it before the staging is deleted
+    const dispatch1 = try remote.pushDispatch(
+        "collect-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = dest_root, .mode = .ephemeral, .direction = .pull },
+    );
+    var ran1 = try events.waitJobFinished(io);
+    defer ran1.deinit(gpa);
+    try expect(ran1.job_finished.success);
+    try expect(ran1.job_finished.dispatch_id == dispatch1);
+
+    var pulled1 = try waitSyncPhase(&events, io, .finished);
+    defer pulled1.deinit(gpa);
+    try expect(pulled1.sync_progress.direction == .pull);
+    try expect(pulled1.sync_progress.mode == .ephemeral);
+    try expect(pulled1.sync_progress.files_done == 1);
+
+    // The output was collected and the unrelated file survived
+    const out_path = try std.fs.path.join(gpa, &.{ dest_root, "out.txt" });
+    defer gpa.free(out_path);
+    const out = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
+    defer gpa.free(out);
+    try expectEqualStrings("\x00\x00\x00\x00\x00\x00\x00\x00", out);
+    const local = try std.Io.Dir.cwd().readFileAlloc(io, local_path, gpa, .unlimited);
+    defer gpa.free(local);
+    try expectEqualStrings("mine", local);
+
+    // The run's staging workspace died with the settled collection
+    const staging1 = try env.stagingPath("collect-task", "build", dispatch1);
+    defer gpa.free(staging1);
+    try testutil.waitRemoved(io, staging1);
+
+    // A second run stages fresh again: only its new output is
+    // collected and the previously collected files are not pruned
+    const steps2 = [_]task_types.Step{.{ .command = .{
+        .value = "dd if=/dev/zero of=out2.txt bs=4 count=1",
+    } }};
+    const dispatch2 = try remote.pushDispatch(
+        "collect-task",
+        "build",
+        agent_spec,
+        &steps2,
+        .{ .root = dest_root, .mode = .ephemeral, .direction = .pull },
+    );
+    var ran2 = try events.waitJobFinished(io);
+    defer ran2.deinit(gpa);
+    try expect(ran2.job_finished.success);
+    try expect(ran2.job_finished.dispatch_id == dispatch2);
+
+    var pulled2 = try waitSyncPhase(&events, io, .finished);
+    defer pulled2.deinit(gpa);
+    try expect(pulled2.sync_progress.direction == .pull);
+    try expect(pulled2.sync_progress.files_done == 1);
+    try expect(pulled2.sync_progress.files_total == 1);
+
+    const out2_path = try std.fs.path.join(gpa, &.{ dest_root, "out2.txt" });
+    defer gpa.free(out2_path);
+    const out2 = try std.Io.Dir.cwd().readFileAlloc(io, out2_path, gpa, .unlimited);
+    defer gpa.free(out2);
+    try expectEqualStrings("\x00\x00\x00\x00", out2);
+    const out_again = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
+    defer gpa.free(out_again);
+    try expectEqualStrings("\x00\x00\x00\x00\x00\x00\x00\x00", out_again);
+
+    // Both runs released their retained workspaces
+    var waited: usize = 0;
+    while (!agent.isIdle()) {
+        try expect(waited < 500);
+        waited += 1;
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    agent.stop();
+    agent_thread.join();
+    try expect(agent.isIdle());
+    try expect(remote.syncs.count() == 0);
+    try expect(remote.dispatched_jobs.count() == 0);
+}
+
+test "remote_sync_pull_start_failure_reports_failed_sync" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+
+    // A destination below an existing file cannot be created
+    try testutil.writeFileInDir(io, env.dir, "blocker", "x");
+    const blocked_root = try std.fs.path.join(gpa, &.{ env.path, "blocker", "pulled" });
+    defer gpa.free(blocked_root);
+
+    var events = testutil.RemoteEventSink.init(io, gpa);
+    defer events.deinit();
+
+    var remote = try remote_manager.RemoteManager.init(io, gpa);
+    defer remote.deinit();
+    remote.setEventSink(.{ .ptr = &events, .emit = testutil.RemoteEventSink.emit });
+    try remote.start(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(remote.getAddress().?);
+    var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+
+    try testutil.waitAgentRegistered(io, remote);
+
+    const agent_spec = task_types.RemoteRunSpec{ .name = "runner1" };
+    const steps = [_]task_types.Step{.{ .command = .{ .value = "test -d ." } }};
+    _ = try remote.pushDispatch(
+        "collect-task",
+        "build",
+        agent_spec,
+        &steps,
+        .{ .root = blocked_root, .mode = .persistent, .direction = .pull },
+    );
+
+    // The job result is not held hostage by the failed collection
+    var ran = try events.waitJobFinished(io);
+    defer ran.deinit(gpa);
+    try expect(ran.job_finished.success);
+
+    var failed = try waitSyncPhase(&events, io, .failed);
+    defer failed.deinit(gpa);
+    try expect(failed.sync_progress.direction == .pull);
+    try expect(failed.sync_progress.mode == .persistent);
+
+    // The failed pull emits no second job result
+    var quiet: usize = 0;
+    while (quiet < 30) : (quiet += 1) {
+        while (events.queue.pop()) |event| {
+            defer event.deinit(gpa);
+            try expect(event != .job_finished);
+        }
+        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+    }
+    try expect(remote.syncs.count() == 0);
+    try expect(remote.dispatched_jobs.count() == 0);
+
+    agent.stop();
+    agent_thread.join();
+    try expect(agent.isIdle());
+}
+
 test "manager_run_history_prefetch" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\name: history
@@ -535,10 +1968,10 @@ test "manager_run_history_prefetch" {
 }
 
 test "manager_no_prefetch_by_default" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\name: history
@@ -573,10 +2006,10 @@ test "manager_no_prefetch_by_default" {
 }
 
 test "manager_last_finished_run" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\name: last-run
@@ -654,35 +2087,6 @@ test "manager_last_finished_run" {
     try expect(tasks_final[0].last_run.?.status == .success);
 }
 
-test "examples" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
-    const cwd = std.Io.Dir.cwd();
-
-    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
-        .data_dir = env.data_dir,
-    });
-    defer task_manager.deinit();
-
-    const examples_dir = "examples";
-    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
-    defer dir.close(io);
-
-    var it = dir.iterate();
-
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const task_path = try std.fs.path.join(gpa, &.{
-            examples_dir,
-            entry.name,
-        });
-        defer gpa.free(task_path);
-
-        _ = try task_manager.loadOrCreateWithPath(task_path, null);
-    }
-}
 /// Check that a scheduler is registered for a watched path with the given
 /// scope.
 fn expectWatchRegistration(
@@ -700,10 +2104,10 @@ fn expectWatchRegistration(
 }
 
 test "manager_multi_watch_register_remove" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -758,10 +2162,10 @@ test "manager_multi_watch_register_remove" {
 }
 
 test "manager_multi_watch_mixed_scopes_cleanup" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -807,10 +2211,10 @@ test "manager_multi_watch_mixed_scopes_cleanup" {
 }
 
 test "manager_watch_duplicate_roots_deduped" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -860,10 +2264,10 @@ test "manager_watch_duplicate_roots_deduped" {
 }
 
 test "manager_watch_registration_rollback" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -908,6 +2312,10 @@ test "manager_watch_registration_rollback" {
     try expect(diagnostics.err != null);
     try std.testing.expectEqual(error.WatchPathNotFound, diagnostics.err.?);
 
+    // The diagnostic message must contain the watch path
+    try expect(diagnostics.message != null);
+    try expect(std.mem.indexOf(u8, diagnostics.message.?, missing_path) != null);
+
     // All partial registrations were undone
     try std.testing.expectEqual(@as(usize, 0), task_manager.watch_map.count());
     try std.testing.expectEqual(
@@ -924,10 +2332,10 @@ test "manager_watch_registration_rollback" {
 }
 
 test "manager_timer_registration_lifecycle" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: timer
@@ -978,10 +2386,10 @@ test "manager_timer_registration_lifecycle" {
 }
 
 test "manager_interval_and_watch_combo" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1065,10 +2473,10 @@ test "roundtrip_multi_trigger_yaml" {
 }
 
 test "apply_edited_task" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var env: TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
     const task_file =
         \\ name: task-edit
@@ -1077,7 +2485,7 @@ test "apply_edited_task" {
         \\   noop:
         \\     steps: []
     ;
-    const path = try env.createTaskFile(gpa, "task-edit.yml", task_file);
+    const path = try env.createTaskFile("task-edit.yml", task_file);
     defer gpa.free(path);
 
     const triggered_file =
@@ -1090,7 +2498,7 @@ test "apply_edited_task" {
         \\     steps:
         \\       - command: "true"
     ;
-    const triggered_path = try env.createTaskFile(gpa, "task-triggered.yml", triggered_file);
+    const triggered_path = try env.createTaskFile("task-triggered.yml", triggered_file);
     defer gpa.free(triggered_path);
 
     const task_manager = try TaskManager.initWithOptions(io, gpa, 1, .{
@@ -1153,4 +2561,57 @@ test "apply_edited_task" {
     try task_manager.beginTask("503", .{});
     try task_manager.waitUntilIdle();
     try expect(task_manager.datastore.tasks.get("503") != null);
+}
+
+test "remote_agent_disconnect_stress" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+
+    const fx = try testutil.AgentServer.start(&env, .{ .concurrency = 1 });
+    defer fx.deinit();
+
+    for (0..10) |cycle| {
+        const conn = try fx.acceptConn();
+        defer conn.deinit();
+
+        const base: u64 = @intCast(cycle * 1_000_000);
+        // Flood with frames
+        for (0..3000) |n| {
+            try conn.send(.{ .sync_end = .{
+                .job_id = base + @as(u64, n),
+            } });
+        }
+        // Close the connection while agent is reading and writing
+        conn.close();
+    }
+}
+
+test "examples" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+    const cwd = std.Io.Dir.cwd();
+
+    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
+        .data_dir = env.data_dir,
+    });
+    defer task_manager.deinit();
+
+    const examples_dir = "examples";
+    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var it = dir.iterate();
+
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        const task_path = try std.fs.path.join(gpa, &.{
+            examples_dir,
+            entry.name,
+        });
+        defer gpa.free(task_path);
+
+        _ = try task_manager.loadOrCreateWithPath(task_path, null);
+    }
 }

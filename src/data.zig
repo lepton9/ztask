@@ -10,6 +10,7 @@ pub const APP_DATA_SUBDIR: []const u8 = "ztask";
 const RUN_COUNTER_FILE: []const u8 = "run_counter";
 const DATA_DIR_NAME: []const u8 = "data";
 const TASKS_DIR_NAME: []const u8 = "tasks";
+const AGENT_DIR_NAME: []const u8 = "agent";
 const TMP_TASK_BASE_NAME: []const u8 = ".ztask-tmp";
 const EDIT_TASK_BASE_NAME: []const u8 = ".ztask-edit";
 const DATA_DIR_ENV_VAR: []const u8 = "ZTASK_DATA_DIR";
@@ -256,6 +257,11 @@ pub const DataStore = struct {
     /// Get and allocate the directory path for task files
     pub fn tasksPath(self: *const DataStore, gpa: std.mem.Allocator) ![]u8 {
         return std.fs.path.join(gpa, &.{ self.root_dir, TASKS_DIR_NAME });
+    }
+
+    /// Get and allocate the directory path for remote agent workspaces.
+    pub fn agentDataPath(gpa: std.mem.Allocator, root_dir: []const u8) ![]u8 {
+        return std.fs.path.join(gpa, &.{ root_dir, AGENT_DIR_NAME });
     }
 
     /// Get and allocate the directory path for a task data
@@ -1869,13 +1875,12 @@ fn getAppDataDir(
 }
 
 test "move_task" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    var env: @import("testing/utils.zig").TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
-    var env: @import("testing/utils.zig").TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
-
-    var store = try env.initDataStore(gpa, .{});
+    var store = try env.initDataStore(.{});
     defer store.deinit(gpa);
 
     const tasks_dir = try store.tasksPath(gpa);
@@ -1912,13 +1917,12 @@ test "move_task" {
 }
 
 test "move_task_repair" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    var env: @import("testing/utils.zig").TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
-    var env: @import("testing/utils.zig").TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
-
-    var store = try env.initDataStore(gpa, .{});
+    var store = try env.initDataStore(.{});
     defer store.deinit(gpa);
 
     const tasks_dir = try store.tasksPath(gpa);
@@ -1969,13 +1973,12 @@ test "move_task_repair" {
 }
 
 test "edit_task_updates_id" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    var env: @import("testing/utils.zig").TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
-    var env: @import("testing/utils.zig").TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
-
-    var store = try env.initDataStore(gpa, .{});
+    var store = try env.initDataStore(.{});
     defer store.deinit(gpa);
 
     const tasks_dir = try store.tasksPath(gpa);
@@ -2017,14 +2020,13 @@ test "edit_task_updates_id" {
 }
 
 test "task_runs_pagination" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
     const testutil = @import("testing/utils.zig");
-    var env: testutil.TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: testutil.TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
-    var store = try env.initDataStore(gpa, .{});
+    var store = try env.initDataStore(.{});
     defer store.deinit(gpa);
 
     const tasks_dir = try store.tasksPath(gpa);
@@ -2093,14 +2095,13 @@ test "task_runs_pagination" {
 }
 
 test "task_runs_pagination_limit_zero" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
     const testutil = @import("testing/utils.zig");
-    var env: testutil.TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
+    var env: testutil.TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
-    var store = try env.initDataStore(gpa, .{});
+    var store = try env.initDataStore(.{});
     defer store.deinit(gpa);
 
     const tasks_dir = try store.tasksPath(gpa);
@@ -2137,13 +2138,12 @@ test "task_runs_pagination_limit_zero" {
 }
 
 test "task_runs_unknown_task" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    var env: @import("testing/utils.zig").TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
 
-    var env: @import("testing/utils.zig").TestEnv = try .init(gpa);
-    defer env.deinit(gpa);
-
-    var store = try env.initDataStore(gpa, .{});
+    var store = try env.initDataStore(.{});
     defer store.deinit(gpa);
 
     const unknown_id = "unknown-id";

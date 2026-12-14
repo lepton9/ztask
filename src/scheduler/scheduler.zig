@@ -20,6 +20,11 @@ const ErrorDAG = dag.ErrorDAG;
 
 const log = std.log.scoped(.scheduler);
 
+/// Max time spent handling events per scheduler update pass.
+const DRAIN_BUDGET_NS = 2 * std.time.ns_per_ms;
+/// Max job results fetched from the result queue per `get` call.
+const RESULT_BATCH_SIZE = 32;
+
 test {
     _ = dag;
     _ = queue_zig;
@@ -371,11 +376,33 @@ pub const Scheduler = struct {
         job_meta.status = .running;
         self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
 
+        // A job-level sync spec overrides the task-level one
+        var sync_spec: ?task_zig.SyncSpec = null;
+        defer if (sync_spec) |*s| s.deinit(self.gpa);
+        sync_spec = resolveSyncSpec(
+            self.io,
+            self.gpa,
+            self.task.cwd,
+            node.ptr.sync orelse self.task.sync,
+        ) catch |err| {
+            log.warn(
+                "Failed to prepare workspace sync for job '{s}': {s}",
+                .{ node.ptr.name, @errorName(err) },
+            );
+            self.onJobCompleted(node, .{
+                .success = false,
+                .runner = .remote,
+                .err = localrunner.ResultError.SyncFailed,
+            });
+            return;
+        };
+
         const dispatch_id = self.remote_manager.pushDispatch(
             self.task_meta.task_id,
             node.ptr.name,
             node.ptr.run_on.remote,
             node.ptr.steps,
+            sync_spec,
         ) catch |err| {
             log.warn(
                 "Failed to queue remote dispatch of job '{s}': {s}",
@@ -384,7 +411,10 @@ pub const Scheduler = struct {
             self.onJobCompleted(node, .{
                 .success = false,
                 .runner = .remote,
-                .err = localrunner.ResultError.RunnerNotConnected,
+                .err = if (err == error.FrameTooLarge)
+                    localrunner.ResultError.MessageTooLarge
+                else
+                    localrunner.ResultError.RunnerNotConnected,
             });
             return;
         };
@@ -445,8 +475,8 @@ pub const Scheduler = struct {
         self.active_runners.clearRetainingCapacity();
 
         self.skipRemainingJobs();
-        self.handleResults();
-        self.handleLogs();
+        _ = self.handleResults(true);
+        _ = self.handleLogs(true);
 
         // Log task metadata
         self.task_meta.status = .interrupted;
@@ -516,18 +546,29 @@ pub const Scheduler = struct {
         self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
     }
 
-    /// Update the scheduler and handle pending events
-    pub fn update(self: *Scheduler) void {
-        self.handleLogs();
-        self.handleResults();
+    /// Update the scheduler and handle pending events.
+    ///
+    /// Unless `full_drain` is set, only a bounded amount of time is spent
+    /// handling events per call. Returns true when events were left
+    /// unprocessed and another pass is needed.
+    pub fn update(self: *Scheduler, full_drain: bool) bool {
+        var pending = self.handleLogs(full_drain);
+        if (self.handleResults(full_drain)) pending = true;
+        return pending;
     }
 
-    /// Handle the completed job results
-    fn handleResults(self: *Scheduler) void {
-        var results: [4]Result = undefined;
+    /// Handle the completed job results. Returns true when there are more
+    /// results left to handle.
+    fn handleResults(self: *Scheduler, full_drain: bool) bool {
+        var results: [RESULT_BATCH_SIZE]Result = undefined;
+        const started = std.Io.Timestamp.now(self.io, .awake);
         while (true) {
-            const n = self.result_queue.get(self.io, &results, 0) catch return;
-            if (n == 0) return;
+            if (!full_drain and
+                started.untilNow(self.io, .awake).toNanoseconds() >= DRAIN_BUDGET_NS)
+                return true;
+
+            const n = self.result_queue.get(self.io, &results, 0) catch return false;
+            if (n == 0) return false;
 
             for (results[0..n]) |*res| {
                 defer res.result.deinit(self.gpa);
@@ -548,9 +589,16 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Handle the job log events in the queue
-    fn handleLogs(self: *Scheduler) void {
-        while (self.log_queue.pop()) |event| {
+    /// Handle the job log events in the queue. Returns true when there are
+    /// more log events left to handle.
+    fn handleLogs(self: *Scheduler, full_drain: bool) bool {
+        const started = std.Io.Timestamp.now(self.io, .awake);
+        while (true) {
+            if (!full_drain and
+                started.untilNow(self.io, .awake).toNanoseconds() >= DRAIN_BUDGET_NS)
+                return !self.log_queue.empty();
+
+            const event = self.log_queue.pop() orelse return false;
             defer event.deinit(self.gpa);
             switch (event) {
                 .job_started => |e| {
@@ -578,7 +626,13 @@ pub const Scheduler = struct {
                         .job_name = job_meta.job_name,
                         .success = e.success,
                         .message = e.message,
-                        .duration_ms = if (job_meta.start_time_ms != null and e.timestamp_ms >= job_meta.start_time_ms.?) e.timestamp_ms - job_meta.start_time_ms.? else null,
+                        .duration_ms = blk: {
+                            const start_ms = job_meta.start_time_ms orelse break :blk null;
+                            break :blk if (e.timestamp_ms >= start_ms)
+                                e.timestamp_ms - job_meta.start_time_ms.?
+                            else
+                                null;
+                        },
                     } });
                 },
             }
@@ -710,3 +764,71 @@ pub const Scheduler = struct {
         return status;
     }
 };
+
+/// Resolve the effective sync spec of a remote job dispatch.
+fn resolveSyncSpec(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    base_dir: ?[]const u8,
+    config: ?task_zig.SyncSpec,
+) error{ OutOfMemory, CwdUnavailable }!?task_zig.SyncSpec {
+    var spec: task_zig.SyncSpec = blk: {
+        const spec = config orelse return null;
+        if (spec.mode == .none) return null;
+        break :blk try spec.dupe(gpa);
+    };
+    errdefer spec.deinit(gpa);
+
+    // Resolve the path based on the task cwd
+    const absolute = try task_zig.normalizePath(io, gpa, spec.root, .{
+        .base = base_dir,
+    });
+    gpa.free(spec.root);
+    spec.root = absolute;
+    return spec;
+}
+
+test "resolves_root_and_dupes_exclude" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+
+    const spec = try resolveSyncSpec(io, gpa, base, .{
+        .root = "src",
+        .mode = .persistent,
+        .exclude = &.{ ".zig-cache", "**/*.o" },
+    });
+    try std.testing.expect(spec != null);
+    defer spec.?.deinit(gpa);
+
+    const expected_root = try std.fs.path.join(gpa, &.{ base, "src" });
+    defer gpa.free(expected_root);
+    try std.testing.expectEqualStrings(expected_root, spec.?.root);
+    try std.testing.expectEqual(task_zig.SyncMode.persistent, spec.?.mode);
+    try std.testing.expectEqual(task_zig.SyncDirection.push, spec.?.direction);
+    try std.testing.expectEqualStrings(".zig-cache", spec.?.exclude[0]);
+    try std.testing.expectEqualStrings("**/*.o", spec.?.exclude[1]);
+}
+
+test "none_and_null_disable_sync" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try std.testing.expect((try resolveSyncSpec(io, gpa, null, null)) == null);
+    try std.testing.expect((try resolveSyncSpec(io, gpa, null, .{ .mode = .none })) == null);
+}
+
+test "sync_spec_resolve_defaults" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const spec = try resolveSyncSpec(io, gpa, null, .{});
+    try std.testing.expect(spec != null);
+    defer spec.?.deinit(gpa);
+    try std.testing.expect(std.fs.path.isAbsolute(spec.?.root));
+    try std.testing.expectEqual(task_zig.SyncMode.ephemeral, spec.?.mode);
+    try std.testing.expectEqual(task_zig.SyncDirection.push, spec.?.direction);
+    try std.testing.expect(spec.?.exclude.len == 0);
+}
