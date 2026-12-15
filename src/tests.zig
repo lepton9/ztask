@@ -842,12 +842,7 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
     // leaving the persistent workspace untouched.
     conn.close();
 
-    var waited: usize = 0;
-    while (fx.agent.syncs.count() != 0) {
-        try expect(waited < 500);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
-    }
+    try testutil.waitAgentIdle(io, fx.agent);
     try testutil.expectFileStat(io, gpa, ws_root, "out.txt", "output", declared_mtime);
 
     // The reconnect is clean: a fresh pull over the new connection
@@ -893,14 +888,7 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
     try conn2.send(.{ .sync_end = .{ .job_id = job_id2 } });
     try conn2.send(.{ .release_job = .{ .job_id = job_id2 } });
 
-    // TODO: extract a reusable helper util waitAgentIdle
-    waited = 0;
-    while (fx.agent.jobs.count() != 0) {
-        try expect(waited < 500);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
-    }
-    try expect(fx.agent.isIdle());
+    try testutil.waitAgentIdle(io, fx.agent);
 }
 
 test "remote_sync_ephemeral_pull_lifecycle" {
@@ -1021,12 +1009,7 @@ test "remote_sync_ephemeral_pull_lifecycle" {
     try conn.send(.{ .release_job = .{ .job_id = 602 } });
     try testutil.waitRemoved(io, staging2);
 
-    var waited: usize = 0;
-    while (!fx.agent.isIdle()) {
-        try expect(waited < 500);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
-    }
+    try testutil.waitAgentIdle(io, fx.agent);
 }
 
 test "remote_sync_persistent_multi_page_diff" {
@@ -1514,12 +1497,7 @@ test "remote_sync_pull_collects_job_outputs" {
     defer gpa.free(out_again);
     try expectEqualStrings("world", out_again);
 
-    var waited: usize = 0;
-    while (!agent.isIdle()) {
-        try expect(waited < 500);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
-    }
+    try testutil.waitAgentIdle(io, agent);
     agent.stop();
     agent_thread.join();
     try expect(agent.isIdle());
@@ -1617,12 +1595,7 @@ test "remote_sync_both_pushes_runs_and_pulls" {
     defer gpa.free(staging);
     try testutil.waitRemoved(io, staging);
 
-    var waited: usize = 0;
-    while (!agent.isIdle()) {
-        try expect(waited < 500);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
-    }
+    try testutil.waitAgentIdle(io, agent);
     agent.stop();
     agent_thread.join();
     try expect(agent.isIdle());
@@ -1812,12 +1785,7 @@ test "remote_sync_ephemeral_pull_collects_and_deletes_staging" {
     try expectEqualStrings("\x00\x00\x00\x00\x00\x00\x00\x00", out_again);
 
     // Both runs released their retained workspaces
-    var waited: usize = 0;
-    while (!agent.isIdle()) {
-        try expect(waited < 500);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
-    }
+    try testutil.waitAgentIdle(io, agent);
     agent.stop();
     agent_thread.join();
     try expect(agent.isIdle());

@@ -178,18 +178,6 @@ pub fn expectPathMissing(io: std.Io, path: []const u8) !void {
     try expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
 }
 
-/// Poll until the path no longer exists.
-pub fn waitRemoved(io: std.Io, path: []const u8) !void {
-    const timeout_ms = std.Io.Duration.fromMilliseconds(100).toMilliseconds();
-    var waited_ts = std.Io.Timestamp.now(io, .awake);
-    while (true) {
-        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
-        expect(waited_ts.untilNow(io, .awake).toMilliseconds() < timeout_ms) catch
-            return error.WaitedTooLong;
-        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
-    }
-}
-
 /// Require the stored file `rel` under `dest` to carry `content`.
 pub fn expectFile(
     io: std.Io,
@@ -223,13 +211,60 @@ pub fn expectFileStat(
     try expect(stat.mtime.toMilliseconds() == mtime_ms);
 }
 
+/// How long `waitRemoved` waits for a path to disappear.
+const removal_timeout: std.Io.Duration = .fromMilliseconds(100);
+/// Timeout for the wait helper functions.
+const default_timeout: std.Io.Duration = .fromSeconds(2);
+/// Interval between attempts of the polling wait helpers.
+const poll_interval: std.Io.Duration = .fromMilliseconds(10);
+
+/// Whether `timeout` has fully elapsed since `start`.
+fn timedOut(io: std.Io, start: std.Io.Timestamp, timeout: std.Io.Duration) bool {
+    return start.untilNow(io, .awake).nanoseconds >= timeout.nanoseconds;
+}
+
+/// Poll until the path no longer exists.
+pub fn waitRemoved(io: std.Io, path: []const u8) !void {
+    const start = std.Io.Timestamp.now(io, .awake);
+    while (true) {
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
+        if (timedOut(io, start, removal_timeout)) {
+            std.debug.print("waitRemoved timed out: `{s}` still exists\n", .{path});
+            return error.WaitedTooLong;
+        }
+        try std.Io.sleep(io, poll_interval, .awake);
+    }
+}
+
 /// Poll until at least one agent has registered with `remote`.
 pub fn waitAgentRegistered(io: std.Io, remote: *remote_manager.RemoteManager) !void {
-    var waited: usize = 0;
+    const start = std.Io.Timestamp.now(io, .awake);
     while (remote.agent_count.load(.seq_cst) == 0) {
-        try expect(waited < 200);
-        waited += 1;
-        try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+        if (timedOut(io, start, default_timeout)) return error.WaitedTooLong;
+        try std.Io.sleep(io, poll_interval, .awake);
+    }
+}
+
+/// Poll until the agent has no running or retained jobs, transfers or
+/// queued work left.
+pub fn waitAgentIdle(io: std.Io, agent: *remote_agent.RemoteAgent) !void {
+    const start = std.Io.Timestamp.now(io, .awake);
+    while (!agent.isIdle()) {
+        if (!timedOut(io, start, default_timeout)) {
+            try std.Io.sleep(io, poll_interval, .awake);
+            continue;
+        }
+        std.debug.print(
+            "waitAgentIdle timed out: jobs={d}, syncs={d}, active_runners={d}, queue_empty={}, log_queue_len={d}\n",
+            .{
+                agent.jobs.count(),
+                agent.syncs.count(),
+                agent.active_runners.count(),
+                agent.queue.empty(),
+                agent.log_queue.len(),
+            },
+        );
+        return error.WaitedTooLong;
     }
 }
 
@@ -512,15 +547,17 @@ pub const RemoteEventSink = struct {
         io: std.Io,
         comptime tag: std.meta.Tag(remote_manager.RemoteEvent),
     ) !remote_manager.RemoteEvent {
-        var waited: usize = 0;
+        const start = std.Io.Timestamp.now(io, .awake);
         while (true) {
             while (self.queue.pop()) |event| {
                 if (std.meta.activeTag(event) == tag) return event;
                 event.deinit(self.gpa);
             }
-            try std.testing.expect(waited < 300);
-            waited += 1;
-            try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
+            if (timedOut(io, start, default_timeout)) {
+                std.debug.print("waitEvent timed out waiting for `{s}`: {d} other event(s) queued\n", .{ @tagName(tag), self.queue.len() });
+                return error.WaitedTooLong;
+            }
+            try std.Io.sleep(io, poll_interval, .awake);
         }
     }
 
