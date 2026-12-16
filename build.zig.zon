@@ -2,23 +2,23 @@
     .name = .ztask,
     .version = "0.4.0",
     .fingerprint = 0x67a0b4a4055f624,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .yaml = .{
-            .url = "git+https://github.com/kubkon/zig-yaml.git#b55d8f74624284b3f691cbfb59e0a9b239a37d3c",
-            .hash = "zig_yaml-0.3.0-C1161rqsAgDnPWSLcmv6Hpiw4ZD1UVNDx0Y7HHLsskWk",
+            .url = "git+https://github.com/lepton9/zig-yaml?ref=fix-0.17.1#a7d1f0d8449bf8dcac5e3326433f07f15bebf647",
+            .hash = "zig_yaml-0.3.0-C1161pXeAgAPX3JOfru3k2H9P68LgLr72stoSRmyHBcq",
         },
         .zcli = .{
-            .url = "git+https://github.com/lepton9/zcli#ab1b9fbe0666f6d5653b71e9fb3a518c79c8baab",
-            .hash = "zcli-0.4.2-Of3s8bBEAgA2c5Vdqf1gPqwAa44tCjZ4eoDV404EqdvM",
+            .url = "git+https://github.com/lepton9/zcli.git#fbf979de1c1ce244d9f32dce7e46ef679b8a72c9",
+            .hash = "zcli-0.4.2-Of3s8bBEAgDGS_hdGvS2LDT3L6BWFPvd8f0b65muz93z",
         },
         .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis#173a890d1394946b5d7623c66cd34bcd36d8eeb8",
-            .hash = "vaxis-0.6.0-BWNV_OybDABnzf12gCPzy_IgAjkKkonDJF-2O_7XyLtD",
+            .url = "git+https://github.com/rockorager/libvaxis.git#82f1d16f9c8cdc1877e24598769aec7e7f330737",
+            .hash = "vaxis-0.6.0-BWNV_Hh7EgAiadAe7Vtm0kKcNp_Y1cNvize4Wy4RRb_2",
         },
         .nightwatch = .{
-            .url = "git+https://github.com/neurocyte/nightwatch#cac3b9edb3a59f5b3a290cf3b76044ad9b09ef28",
-            .hash = "nightwatch-1.0.0-uXzeHyOgAgCvaBhschfx3LA48n01bLYOVBQUXYjvrREM",
+            .url = "git+https://github.com/neurocyte/nightwatch.git#47210b71bac6bd29f95d0cde05ac9811265b9157",
+            .hash = "nightwatch-1.0.0-uXzeH5ATAwBbklxRnxiqOzLs6S6WL1Kh69N5bO9U0NcD",
         },
     },
     .paths = .{

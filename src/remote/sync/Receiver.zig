@@ -548,7 +548,7 @@ test "receiver_writes_and_commits" {
 
     if (comptime std.Io.File.Permissions.has_executable_bit) {
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
-        try expect(@intFromEnum(stat.permissions) & 0o777 == 0o644);
+        try expect(@backingInt(stat.permissions) & 0o777 == 0o644);
     }
 }
 

@@ -1418,8 +1418,8 @@ pub fn fmtWriteFile(
 
 /// Check if the error is in the given error set.
 pub fn inErrorSet(err: anyerror, comptime E: type) bool {
-    if (@typeInfo(E).error_set) |err_set| for (err_set) |err_info| {
-        if (std.mem.eql(u8, @errorName(err), err_info.name)) return true;
+    if (@typeInfo(E).error_set.error_names) |err_set| for (err_set) |err_name| {
+        if (std.mem.eql(u8, @errorName(err), err_name)) return true;
     };
     return false;
 }

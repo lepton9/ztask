@@ -79,8 +79,8 @@ const MsgUnionInfo = @typeInfo(Msg).@"union";
 const ParseFn = *const fn ([]const u8) ParseError!Msg;
 const SerializeFn = *const fn (std.mem.Allocator, Msg) error{OutOfMemory}![]u8;
 
-const parse_table: [MsgUnionInfo.fields.len]ParseFn = initParseTable();
-const serialize_table: [MsgUnionInfo.fields.len]SerializeFn = initSerializeTable();
+const parse_table: [MsgUnionInfo.field_names.len]ParseFn = initParseTable();
+const serialize_table: [MsgUnionInfo.field_names.len]SerializeFn = initSerializeTable();
 
 pub const ParseError = error{
     EmptyMessage,
@@ -127,13 +127,13 @@ pub const Msg = union(enum) {
         const msg_type = std.enums.fromInt(Msg.Tag, payload[0]) orelse
             return error.InvalidMsgType;
         const msg = payload[1..];
-        return parse_table[@intFromEnum(msg_type)](msg);
+        return parse_table[@backingInt(msg_type)](msg);
     }
 
     /// Serialize a message to an owned payload string.
     pub fn serialize(self: Msg, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
         const tag = std.meta.activeTag(self);
-        return serialize_table[@intFromEnum(tag)](gpa, self);
+        return serialize_table[@backingInt(tag)](gpa, self);
     }
 };
 
@@ -151,16 +151,15 @@ pub const OwnedMsg = struct {
 };
 
 /// Initialize function table for message parse functions
-fn initParseTable() [MsgUnionInfo.fields.len]ParseFn {
-    var table: [MsgUnionInfo.fields.len]ParseFn = undefined;
+fn initParseTable() [MsgUnionInfo.field_names.len]ParseFn {
+    var table: [MsgUnionInfo.field_names.len]ParseFn = undefined;
 
-    for (MsgUnionInfo.fields) |field| {
-        const tag = @field(Msg.Tag, field.name);
-        const T = field.type;
+    for (MsgUnionInfo.field_names, MsgUnionInfo.field_types) |f_name, T| {
+        const tag = @field(Msg.Tag, f_name);
 
-        table[@intFromEnum(tag)] = struct {
+        table[@backingInt(tag)] = struct {
             fn f(msg: []const u8) error{ InvalidMsg, InvalidEnumValue }!Msg {
-                return @unionInit(Msg, field.name, try deserialize(T, msg));
+                return @unionInit(Msg, f_name, try deserialize(T, msg));
             }
         }.f;
     }
@@ -168,16 +167,15 @@ fn initParseTable() [MsgUnionInfo.fields.len]ParseFn {
 }
 
 /// Initialize function table for message serialization functions
-fn initSerializeTable() [MsgUnionInfo.fields.len]SerializeFn {
-    var table: [MsgUnionInfo.fields.len]SerializeFn = undefined;
+fn initSerializeTable() [MsgUnionInfo.field_names.len]SerializeFn {
+    var table: [MsgUnionInfo.field_names.len]SerializeFn = undefined;
 
-    for (MsgUnionInfo.fields) |field| {
-        const tag = @field(Msg.Tag, field.name);
-        const T = field.type;
+    for (MsgUnionInfo.field_names, MsgUnionInfo.field_types) |f_name, T| {
+        const tag = @field(Msg.Tag, f_name);
 
-        table[@intFromEnum(tag)] = struct {
+        table[@backingInt(tag)] = struct {
             fn f(gpa: std.mem.Allocator, value: Msg) error{OutOfMemory}![]u8 {
-                const value_field = @field(value, field.name);
+                const value_field = @field(value, f_name);
                 return try serializePayload(T, tag, gpa, value_field);
             }
         }.f;
@@ -192,13 +190,13 @@ fn minSerializedLen(comptime T: type) usize {
         .@"struct" => |s| {
             if (comptime asListView(T)) |_| return @sizeOf(u32); // count prefix only
             var total: usize = 0;
-            inline for (s.fields) |field| total += minSerializedLen(field.type);
+            inline for (s.field_types) |f_type| total += minSerializedLen(f_type);
             return total;
         },
         .@"union" => |u| {
             var min: ?usize = null;
-            inline for (u.fields) |field| {
-                const n = minSerializedLen(field.type);
+            inline for (u.field_types) |f_type| {
+                const n = minSerializedLen(f_type);
                 min = if (min) |m| @min(m, n) else n;
             }
             return 1 + (min orelse 0); // tag byte + smallest variant
@@ -223,15 +221,15 @@ fn maxSerializedLen(comptime T: type) ?usize {
         .@"struct" => |s| {
             if (comptime asListView(T)) |_| return null;
             var total: usize = 0;
-            inline for (s.fields) |field| {
-                total += maxSerializedLen(field.type) orelse return null;
+            inline for (s.field_types) |f_type| {
+                total += maxSerializedLen(f_type) orelse return null;
             }
             return total;
         },
         .@"union" => |u| {
             var max: usize = 0;
-            inline for (u.fields) |field| {
-                max += maxSerializedLen(field.type) orelse return null;
+            inline for (u.field_types) |f_type| {
+                max += maxSerializedLen(f_type) orelse return null;
             }
             return max + 1; // tag byte + variants
         },
@@ -259,8 +257,8 @@ fn serializedLen(comptime T: type, value: T) usize {
             }
 
             var total: usize = 0;
-            inline for (s.fields) |field|
-                total += serializedLen(field.type, @field(value, field.name));
+            inline for (s.field_names, s.field_types) |f_name, f_type|
+                total += serializedLen(f_type, @field(value, f_name));
             return total;
         },
         .@"union" => {
@@ -460,7 +458,7 @@ fn serializePayload(
 ) error{OutOfMemory}![]u8 {
     var msg = try std.ArrayList(u8).initCapacity(gpa, 1 + serializedLen(T, value));
     errdefer msg.deinit(gpa);
-    msg.appendAssumeCapacity(@intFromEnum(M));
+    msg.appendAssumeCapacity(@backingInt(M));
     serializeField(T, value, &msg);
     std.debug.assert(msg.items.len == msg.capacity);
     return msg.toOwnedSlice(gpa);
@@ -499,20 +497,20 @@ fn serializeField(
     switch (comptime @typeInfo(T)) {
         .@"struct" => |s| {
             if (comptime asListView(T)) |L| return serializeList(L.ItemType, value, msg);
-            inline for (s.fields) |field| {
-                serializeField(field.type, @field(value, field.name), msg);
+            inline for (s.field_names, s.field_types) |f_name, f_type| {
+                serializeField(f_type, @field(value, f_name), msg);
             }
         },
         .@"union" => {
             const tag = std.meta.activeTag(value);
-            msg.appendAssumeCapacity(@intCast(@intFromEnum(tag)));
+            msg.appendAssumeCapacity(@intCast(@backingInt(tag)));
             switch (value) {
                 inline else => |payload| serializeField(@TypeOf(payload), payload, msg),
             }
         },
         .@"enum" => |e| {
             const Tag = e.tag_type;
-            const raw: Tag = @intFromEnum(value);
+            const raw: Tag = @backingInt(value);
             const bytes = @divExact(@typeInfo(Tag).int.bits, 8);
             std.mem.writeInt(Tag, buf[0..bytes], raw, .little);
             msg.appendSliceAssumeCapacity(buf[0..bytes]);
@@ -558,8 +556,8 @@ fn deserializeField(
         .@"struct" => |s| {
             if (comptime asListView(T)) |L| return deserializeList(L.ItemType, buffer, pos);
             var value: T = undefined;
-            inline for (s.fields) |field| {
-                @field(value, field.name) = try deserializeField(field.type, buffer, pos);
+            inline for (s.field_types, s.field_names) |f_type, f_name| {
+                @field(value, f_name) = try deserializeField(f_type, buffer, pos);
             }
             return value;
         },
@@ -569,11 +567,11 @@ fn deserializeField(
             pos.* += 1;
             const Tag = u.tag_type orelse @compileError("Untagged unions not supported");
             const tag = std.enums.fromInt(Tag, raw) orelse return error.InvalidEnumValue;
-            inline for (u.fields) |field| if (tag == @field(Tag, field.name)) {
+            inline for (u.field_types, u.field_names) |f_type, f_name| if (tag == @field(Tag, f_name)) {
                 return @unionInit(
                     T,
-                    field.name,
-                    try deserializeField(field.type, buffer, pos),
+                    f_name,
+                    try deserializeField(f_type, buffer, pos),
                 );
             };
             return error.InvalidEnumValue;
@@ -879,7 +877,7 @@ test "union_round_trip" {
     const serialized = try serializeAlloc(U, gpa, U{ .count = 1 });
     defer gpa.free(serialized);
     try expect(serialized.len == 1 + @sizeOf(u32));
-    try expect(serialized[0] == @intFromEnum(Tag.count));
+    try expect(serialized[0] == @backingInt(Tag.count));
     try expect(std.mem.readInt(u32, serialized[1..5], .little) == 1);
 
     // Unknown tag byte
@@ -1128,11 +1126,11 @@ test "manifest" {
 
 test "manifest_max_path_entry_fits_frame" {
     const gpa = std.testing.allocator;
-    const path = "a" ** SYNC_MAX_PATH_LEN;
+    const path: [SYNC_MAX_PATH_LEN]u8 = @splat('a');
     const msg: ManifestMsg = .{
         .job_id = 1,
         .total_entries = 1,
-        .entries = .fromSlice(&.{.{ .path = path, .size = 0, .mtime_ms = 0 }}),
+        .entries = .fromSlice(&.{.{ .path = &path, .size = 0, .mtime_ms = 0 }}),
     };
     const serialized = try serialize(gpa, .{ .manifest = msg });
     defer gpa.free(serialized);
@@ -1142,7 +1140,7 @@ test "manifest_max_path_entry_fits_frame" {
 
     const parsed_msg = try Msg.parse(serialized);
     const parsed: ManifestMsg = parsed_msg.manifest;
-    try std.testing.expectEqualStrings(path, parsed.entries.at(0).?.path);
+    try std.testing.expectEqualStrings(&path, parsed.entries.at(0).?.path);
 }
 
 test "file_req" {
@@ -1243,11 +1241,11 @@ test "sync_ack" {
 
 test "sync_chunk_frame_budget" {
     const gpa = std.testing.allocator;
-    const path = "a" ** SYNC_MAX_PATH_LEN;
+    const path: [SYNC_MAX_PATH_LEN]u8 = @splat('a');
     const data = try gpa.alloc(u8, SYNC_CHUNK_SIZE);
     defer gpa.free(data);
     @memset(data, 0xab);
-    const msg: FileChunkMsg = .{ .job_id = 1, .path = path, .offset = 0, .data = data };
+    const msg: FileChunkMsg = .{ .job_id = 1, .path = &path, .offset = 0, .data = data };
     const serialized = try serialize(gpa, .{ .file_chunk = msg });
     defer gpa.free(serialized);
     try expect(serialized.len == MAX_FRAME_SIZE);
@@ -1296,7 +1294,7 @@ test "owned_msg_frees_frame_on_parse_error" {
     const unknown_tag = try gpa.dupe(u8, &.{255});
     try expectError(error.InvalidMsgType, parseOwned(gpa, unknown_tag));
     // Truncated frame
-    const truncated = try gpa.dupe(u8, &.{ @intFromEnum(Msg.Tag.register), 0 });
+    const truncated = try gpa.dupe(u8, &.{ @backingInt(Msg.Tag.register), 0 });
     try expectError(error.InvalidMsg, parseOwned(gpa, truncated));
     // An empty frame
     const empty = try gpa.dupe(u8, &.{});

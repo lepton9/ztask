@@ -542,7 +542,7 @@ pub const Step = union(enum) {
 
 pub const Id = struct {
     value: u64 = 0,
-    bytes: [MAX_LEN]u8 = [_]u8{0} ** MAX_LEN,
+    bytes: [MAX_LEN]u8 = @splat(0),
     /// Allocated custom id string.
     str: ?[]const u8 = null,
 

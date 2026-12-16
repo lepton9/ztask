@@ -919,7 +919,7 @@ pub fn runCmd(
 
     const cmdFn = cmd.exec orelse return;
     cmdFn(&ctx) catch |err| {
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             std.debug.dumpCurrentStackTrace(.{});
         }
         std.log.err("Unexpected error: {any}", .{err});

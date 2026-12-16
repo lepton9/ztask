@@ -331,7 +331,7 @@ pub const File = struct {
 fn applyPermissions(file: std.Io.File, io: std.Io, permissions: u32) !void {
     const Permissions = std.Io.File.Permissions;
     if (comptime Permissions.has_executable_bit) {
-        try file.setPermissions(io, @enumFromInt(permissions & 0o777));
+        try file.setPermissions(io, @fromBackingInt(@intCast(permissions & 0o777)));
     } else {
         const perms: Permissions = if (permissions & 0o111 != 0)
             .executable_file
@@ -344,7 +344,7 @@ fn applyPermissions(file: std.Io.File, io: std.Io, permissions: u32) !void {
 /// Convert platform permissions to wire mode bits.
 pub fn wirePermissions(permissions: std.Io.File.Permissions) u32 {
     if (comptime std.Io.File.Permissions.has_executable_bit) {
-        return @intFromEnum(permissions) & 0o777;
+        return @backingInt(permissions) & 0o777;
     } else {
         // TODO: maybe extract a constant
         return 0o644;
@@ -477,7 +477,7 @@ test "directory_read_write_roundtrip" {
         const path = try paths.nativeRelPath(gpa, root, "a/b.txt");
         defer gpa.free(path);
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
-        try expect(@intFromEnum(stat.permissions) & 0o777 == 0o755);
+        try expect(@backingInt(stat.permissions) & 0o777 == 0o755);
     }
 
     // Reopening and writing a shorter body truncates the stale tail

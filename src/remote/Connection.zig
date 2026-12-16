@@ -477,7 +477,7 @@ test "writer rejects oversized frames" {
     const gpa = std.testing.allocator;
     var w: Writer = .init(std.testing.io, gpa, undefined);
     defer w.deinit();
-    const oversized = [_]u8{0} ** (protocol.MAX_FRAME_SIZE + 1);
+    const oversized: [protocol.MAX_FRAME_SIZE + 1]u8 = @splat(0);
     try std.testing.expectError(error.FrameTooLarge, w.sendFrame(&oversized));
     try std.testing.expectError(error.FrameTooLarge, w.enqueue(&oversized));
     try std.testing.expectError(error.FrameTooLarge, w.enqueueOwned(@constCast(&oversized)));

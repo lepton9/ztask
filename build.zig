@@ -23,13 +23,13 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
 
     // Testing
     const test_step = b.step("test", "Run tests");
     const run_tests = b.addRunArtifact(tests);
     test_step.dependOn(&run_tests.step);
-    if (b.args) |args| run_tests.addArgs(args);
+    run_tests.addPassthruArgs();
 
     // CI
     const ci_step = b.step("ci", "Build for all platforms and run tests");

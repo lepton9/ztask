@@ -1336,7 +1336,7 @@ pub const TaskManager = struct {
             };
 
             if (sched.status == .waiting) break :blk .{
-                .state = .{ .wait = void{} },
+                .state = .{ .wait = {} },
                 .jobs = jobs,
             };
 

@@ -269,7 +269,7 @@ directly using the `--editor` option.
 
 ### Requirements
 
-- Zig 0.16.0 (see `build.zig.zon`)
+- Zig (see version from `build.zig.zon`)
 
 ### Build
 

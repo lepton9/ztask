@@ -373,11 +373,11 @@ pub const RemoteAgent = struct {
             .error_msg => |m| {
                 self.writeStatus(
                     "Remote server error ({s}/{d}): {s}\n",
-                    .{ @tagName(m.code), @intFromEnum(m.code), m.message },
+                    .{ @tagName(m.code), @backingInt(m.code), m.message },
                 );
                 log.err(
                     "Remote server error ({s}/{d}): {s}",
-                    .{ @tagName(m.code), @intFromEnum(m.code), m.message },
+                    .{ @tagName(m.code), @backingInt(m.code), m.message },
                 );
                 switch (m.code) {
                     .NameTaken => self.exit_error = ExitError.NameTaken,
@@ -916,7 +916,7 @@ pub const RemoteAgent = struct {
     fn heartbeat(self: *RemoteAgent) !void {
         if (!self.shouldSendHeartbeat()) return;
         self.connection.setLastAccessed();
-        var buf: [1]u8 = .{@intFromEnum(protocol.Msg.heartbeat)};
+        var buf: [1]u8 = .{@backingInt(protocol.Msg.heartbeat)};
         self.sendMessage(&buf);
     }
 

@@ -18,8 +18,6 @@ jobs:
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
 
       - name: Check format
         run: zig fmt --check ./*.zig src/*.zig
@@ -40,8 +38,6 @@ jobs:
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
-        with:
-          version: 0.16.0
 
       - name: Create release builds
         run: zig build release

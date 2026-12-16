@@ -274,7 +274,7 @@ pub const LocalRunner = struct {
                 self.mutex.unlock(self.io);
 
                 if (pid_opt) |pid| outer: switch (builtin.os.tag) {
-                    .windows => _ = std.os.windows.ntdll.NtTerminateProcess(pid, @enumFromInt(1)),
+                    .windows => _ = std.os.windows.ntdll.NtTerminateProcess(pid, @fromBackingInt(@intCast(1))),
                     .wasi => {},
                     else => {
                         // Kill the whole process group.
