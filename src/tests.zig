@@ -221,33 +221,36 @@ test "begin_task_while_running" {
 
     const task = try parse.parseTaskBuffer(io, gpa, task_file);
     const watch_task = try parse.parseTaskBuffer(io, gpa, watch_file);
-    try task_manager.loaded_tasks.put(gpa, task.id.fmt(), task);
-    try task_manager.loaded_tasks.put(gpa, watch_task.id.fmt(), watch_task);
+
+    const task_id = try task_manager.adoptTask(task);
+    defer gpa.free(task_id);
+    const watch_id = try task_manager.adoptTask(watch_task);
+    defer gpa.free(watch_id);
 
     // Unknown tasks are not active
     try expect(try task_manager.isTaskActive("nonexistent") == false);
 
     try task_manager.start();
 
-    try task_manager.beginTask(task.id.fmt(), .{});
+    try task_manager.beginTask(task_id, .{});
     try std.testing.expectError(
         error.TaskRunning,
-        task_manager.beginTask(task.id.fmt(), .{}),
+        task_manager.beginTask(task_id, .{}),
     );
     try std.testing.expect(task_manager.schedulers.count() == 1);
 
     // A running task is active
-    try expect(try task_manager.isTaskActive(task.id.fmt()) == true);
+    try expect(try task_manager.isTaskActive(task_id) == true);
 
     // A waiting task with a trigger is active
-    try task_manager.beginTask(watch_task.id.fmt(), .{});
-    try expect(try task_manager.isTaskActive(watch_task.id.fmt()) == true);
+    try task_manager.beginTask(watch_id, .{});
+    try expect(try task_manager.isTaskActive(watch_id) == true);
 
     // The triggered task is stopped and both tasks finish
-    try task_manager.stopTask(watch_task.id.fmt());
+    try task_manager.stopTask(watch_id);
     try task_manager.waitUntilIdle();
-    try expect(try task_manager.isTaskActive(task.id.fmt()) == false);
-    try expect(try task_manager.isTaskActive(watch_task.id.fmt()) == false);
+    try expect(try task_manager.isTaskActive(task_id) == false);
+    try expect(try task_manager.isTaskActive(watch_id) == false);
 }
 
 test "force_interrupt" {
@@ -2268,14 +2271,16 @@ test "manager_watch_registration_rollback" {
         .data_dir = env.data_dir,
     });
     defer task_manager.deinit();
-    try task_manager.loaded_tasks.put(gpa, task.id.fmt(), task);
+
+    const task_id = try task_manager.adoptTask(task);
+    defer gpa.free(task_id);
     try task_manager.start();
 
     var diagnostics: GenericDiagnostics = .{};
     defer diagnostics.deinit(gpa);
     try expectError(
         error.WatchPathNotFound,
-        task_manager.beginTask(task.id.fmt(), .{ .diagnostics = &diagnostics }),
+        task_manager.beginTask(task_id, .{ .diagnostics = &diagnostics }),
     );
     try expect(diagnostics.err != null);
     try std.testing.expectEqual(error.WatchPathNotFound, diagnostics.err.?);
@@ -2295,8 +2300,9 @@ test "manager_watch_registration_rollback" {
         @as(u32, 0),
         task_manager.watcher.time_watcher.watchCount(),
     );
-    try expect(task_manager.schedulers.get(task) == null);
-    try expect(task_manager.loaded_tasks.get(task.id.fmt()) == null);
+
+    try std.testing.expectEqual(0, task_manager.schedulers.count());
+    try expect(task_manager.loaded_tasks.get(task_id) == null);
 }
 
 test "manager_timer_registration_lifecycle" {

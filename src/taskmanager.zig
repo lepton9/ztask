@@ -1122,6 +1122,20 @@ pub const TaskManager = struct {
         return self.loadTask(meta.id, diagnostics);
     }
 
+    /// Adopt ownership of a parsed task and load it into memory.
+    ///
+    /// Returns an allocated ID of the task on success.
+    pub fn adoptTask(self: *TaskManager, task: *Task) ![]u8 {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const id = task.id.fmt();
+        if (self.loaded_tasks.contains(id)) return error.TaskAlreadyLoaded;
+        const id_copy = try self.gpa.dupe(u8, id);
+        errdefer self.gpa.free(id_copy);
+        try self.loaded_tasks.put(self.gpa, id, task);
+        return id_copy;
+    }
+
     /// Load task with ID
     pub fn loadTaskWithId(
         self: *TaskManager,

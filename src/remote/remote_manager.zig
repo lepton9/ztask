@@ -245,6 +245,8 @@ const LegKind = enum { workspace };
 const SyncLabel = struct {
     gpa: std.mem.Allocator,
     manager: *RemoteManager,
+    /// The agent connection the transfer's link borrows.
+    agent_fd: std.Io.net.Socket.Handle,
     task_id: []u8,
     mode: SyncMode,
     direction: SyncDirection,
@@ -375,6 +377,9 @@ pub const AgentHandle = struct {
         return self.connection.conn.stream.socket.handle;
     }
 
+    /// Free the agent connection.
+    ///
+    /// Every transfer borrowing this connection must already be detached.
     fn deinit(self: *AgentHandle, gpa: std.mem.Allocator) void {
         self.workers.stop(&self.connection);
         self.workers.deinit(gpa);
@@ -1264,6 +1269,7 @@ pub const RemoteManager = struct {
                 .mode = mode,
                 .direction = direction,
                 .leg = leg,
+                .agent_fd = agent.fd(),
             };
             errdefer self.gpa.free(label.task_id);
 
@@ -1546,10 +1552,24 @@ pub const RemoteManager = struct {
     fn agentBusySync(self: *RemoteManager, agent: *const AgentHandle) bool {
         var it = self.syncs.iterator();
         while (it.next()) |entry| {
-            const owner = self.dispatched_jobs.getPtr(entry.key_ptr.*) orelse continue;
-            if (owner.sentOver(agent.fd())) return true;
+            if (self.syncSentOver(entry.value_ptr.*, agent.fd())) return true;
         }
         return false;
+    }
+
+    /// Whether a transfer borrows the connection of the agent with the
+    /// given file descriptor.
+    fn syncSentOver(
+        self: *RemoteManager,
+        st: *const sync.Transfer,
+        fd: std.Io.net.Socket.Handle,
+    ) bool {
+        if (st.state) |state| {
+            const label: *const SyncLabel = @ptrCast(@alignCast(state));
+            return label.agent_fd == fd;
+        }
+        const owner = self.dispatched_jobs.getPtr(st.id) orelse return false;
+        return owner.sentOver(fd);
     }
 
     /// Remove the transfer of a job and stop its producer thread.
@@ -1825,8 +1845,7 @@ pub const RemoteManager = struct {
         while (true) {
             var sync_it = self.syncs.iterator();
             const sync_id: ?u64 = blk: while (sync_it.next()) |entry| {
-                const owner = self.dispatched_jobs.getPtr(entry.key_ptr.*) orelse continue;
-                if (!owner.sentOver(fd)) continue;
+                if (!self.syncSentOver(entry.value_ptr.*, fd)) continue;
                 break :blk entry.key_ptr.*;
             } else null;
             const job_id = sync_id orelse break;
@@ -1860,6 +1879,13 @@ pub const RemoteManager = struct {
     /// Remove a connected agent using the socket
     fn removeAgentByFd(self: *RemoteManager, fd: std.Io.net.Socket.Handle) void {
         self.failJobsForAgent(fd);
+
+        // Transfers borrow the agent connection, so none must remain
+        var sync_it = self.syncs.iterator();
+        while (sync_it.next()) |entry| {
+            std.debug.assert(!self.syncSentOver(entry.value_ptr.*, fd));
+        }
+
         var kv = self.agents.fetchRemove(fd);
         if (kv) |*e| {
             log.info("Remote agent disconnected (fd={d}, name={s})", .{
@@ -1869,18 +1895,6 @@ pub const RemoteManager = struct {
             e.value.deinit(self.gpa);
             self.agent_count.store(self.agents.count(), .seq_cst);
             self.emitEvent(.agent_changed) catch {};
-        }
-    }
-
-    /// Remove a connected agent based on the name
-    fn removeAgentByName(self: *RemoteManager, name: []const u8) void {
-        var it = self.agents.iterator();
-        while (it.next()) |e| {
-            const agent = e.value_ptr;
-            if (!std.mem.eql(u8, agent.name orelse continue, name)) continue;
-            var kv = self.agents.fetchRemove(e.key_ptr.*) orelse unreachable;
-            kv.value.deinit(self.gpa);
-            return;
         }
     }
 };
@@ -1946,12 +1960,12 @@ test "sync_transfer_thread_queues_frames_in_order" {
     const source_root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "big.bin", content);
     defer gpa.free(source_root);
 
-    const manager = try RemoteManager.init(io, gpa);
-    defer manager.deinit();
-
     // A one-frame budget forces the producer to wait between chunks
     var agent = try FakeAgent.init(io, gpa, protocol.SYNC_CHUNK_SIZE + 512);
     defer agent.deinit(gpa);
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
 
     const st = try testTransfer(io, gpa, agent.writer, source_root, 7);
     try manager.syncs.put(manager.gpa, 7, st);
@@ -2029,11 +2043,11 @@ test "sync_transfer_persistent_serves_requests" {
     // A second, small file served first.
     try testutil.writeFileInDir(io, tmp.dir, "small.txt", "tiny");
 
-    const manager = try RemoteManager.init(io, gpa);
-    defer manager.deinit();
-
     var agent = try FakeAgent.init(io, gpa, 4 * 1024 * 1024);
     defer agent.deinit(gpa);
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
 
     const st = try testTransferServe(
         io,
@@ -2135,17 +2149,16 @@ test "pull_disconnect_reports_only_the_sync_terminal" {
     var sink = testutil.RemoteEventSink.init(io, gpa);
     defer sink.deinit();
 
-    const manager = try RemoteManager.init(io, gpa);
-    defer manager.deinit();
-    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
-
-    // Standalone writer for a transfer without a live connection
     const writer = try gpa.create(Connection.Writer);
     writer.* = .init(io, gpa, undefined);
     defer {
         writer.deinit();
         gpa.destroy(writer);
     }
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
 
     const st = try testPullTransfer(io, gpa, writer, dest_root, 7);
     try manager.syncs.put(manager.gpa, 7, st);
@@ -2209,11 +2222,11 @@ test "sync_transfer_persistent_multi_page_manifest" {
     const source_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(source_root);
 
-    const manager = try RemoteManager.init(io, gpa);
-    defer manager.deinit();
-
     var agent = try FakeAgent.init(io, gpa, 4 * 1024 * 1024);
     defer agent.deinit(gpa);
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
 
     const st = try testTransferServe(
         io,
@@ -2328,13 +2341,13 @@ test "sync_transfer_fails_on_closed_queue" {
     var sink = testutil.RemoteEventSink.init(io, gpa);
     defer sink.deinit();
 
-    const manager = try RemoteManager.init(io, gpa);
-    defer manager.deinit();
-    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
-
     // A one-frame budget parks the producer with a pending frame
     var agent = try FakeAgent.init(io, gpa, protocol.SYNC_CHUNK_SIZE + 512);
     defer agent.deinit(gpa);
+
+    const manager = try RemoteManager.init(io, gpa);
+    defer manager.deinit();
+    manager.setEventSink(.{ .ptr = &sink, .emit = testutil.RemoteEventSink.emit });
 
     try putTestDispatch(manager, 7, source_root, fdHandle(1));
 
