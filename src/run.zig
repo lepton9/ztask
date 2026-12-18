@@ -522,7 +522,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
 
     // Stop any tasks that might be still running
     task_manager.stopAllTasks();
-    task_manager.waitUntilIdle() catch {};
+    task_manager.waitUntilIdle(.none) catch {};
     try drainRunEvents(gpa, events, out, selected.items, options.verbose);
     try out.flush();
     if (start_failed) return error.TaskStartFailed;

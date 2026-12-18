@@ -28,6 +28,12 @@ test {
     _ = @import("remote/sync.zig");
 }
 
+/// Max time `TaskManager.waitUntilIdle` waits for active tasks to finish
+/// before failing the test.
+const idle_timeout: std.Io.Timeout = .{
+    .duration = .{ .raw = .fromSeconds(5), .clock = .awake },
+};
+
 /// Find a task in the task list snapshot by its id.
 fn findTask(tasks: []snap.UiTaskSnap, task_id: []const u8) ?*snap.UiTaskSnap {
     for (tasks) |*task| {
@@ -183,7 +189,7 @@ test "expected_step_exit_code_succeeds" {
 
     try task_manager.start();
     try task_manager.beginTask(task.id.fmt(), .{});
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
 
     try std.testing.expect(task_manager.schedulers.count() == 0);
     try std.testing.expect(task_manager.loaded_tasks.count() == 0);
@@ -248,7 +254,7 @@ test "begin_task_while_running" {
 
     // The triggered task is stopped and both tasks finish
     try task_manager.stopTask(watch_id);
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try expect(try task_manager.isTaskActive(task_id) == false);
     try expect(try task_manager.isTaskActive(watch_id) == false);
 }
@@ -346,7 +352,7 @@ test "complete_tasks" {
         try task_manager.beginTask(key, .{});
     }
     // Wait for completion
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
 
     try std.testing.expect(task_manager.loaded_tasks.count() == 0);
     try std.testing.expect(task_manager.schedulers.count() == 0);
@@ -402,7 +408,7 @@ test "remote_job" {
     var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
 
     try task_manager.beginTask(task.id.fmt(), .{});
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
 
     agent.stop();
     agent_thread.join();
@@ -445,7 +451,7 @@ test "remote_job_addr" {
     var t = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
 
     try task_manager.beginTask(task.id.fmt(), .{});
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
 
     agent.stop();
     t.join();
@@ -1193,7 +1199,7 @@ test "remote_dispatch_survives_task_unload" {
     try task_manager.beginTask(task.id.fmt(), .{});
 
     try task_manager.stopTask(task.id.fmt());
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try expect(task_manager.schedulers.count() == 0);
 
     task_manager.remote_manager.wake();
@@ -2025,7 +2031,7 @@ test "manager_last_finished_run" {
             _ = arena_state.reset(.retain_capacity);
         }
 
-        try task_manager.waitUntilIdle();
+        try task_manager.waitUntilIdle(idle_timeout);
 
         var detail: snap.UiTaskDetail = undefined;
         var waited: usize = 0;
@@ -2126,7 +2132,7 @@ test "manager_multi_watch_register_remove" {
 
     // Stop the task: all registrations are removed
     try task_manager.stopTask(task.id.fmt());
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try std.testing.expectEqual(@as(usize, 0), task_manager.watch_map.count());
     try expect(task_manager.watcher.file_watcher.watchCount() == 0);
     try std.testing.expectEqual(@as(u32, 0), task_manager.watcher.time_watcher.watchCount());
@@ -2176,7 +2182,7 @@ test "manager_multi_watch_mixed_scopes_cleanup" {
 
     // Both scopes are removed on stop
     try task_manager.stopTask(task.id.fmt());
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try std.testing.expectEqual(@as(usize, 0), task_manager.watch_map.count());
     try expect(task_manager.watcher.file_watcher.watchCount() == 0);
 }
@@ -2229,7 +2235,7 @@ test "manager_watch_duplicate_roots_deduped" {
 
     // Stopping once removes the single registration
     try task_manager.stopTask(task.id.fmt());
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try std.testing.expectEqual(@as(usize, 0), task_manager.watch_map.count());
     try expect(task_manager.watcher.file_watcher.watchCount() == 0);
 }
@@ -2347,7 +2353,7 @@ test "manager_timer_registration_lifecycle" {
     };
 
     try task_manager.stopTask(task.id.fmt());
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try std.testing.expectEqual(@as(usize, 0), task_manager.time_registrations.count());
     try std.testing.expectEqual(@as(u32, 0), task_manager.watcher.time_watcher.watchCount());
 
@@ -2404,7 +2410,7 @@ test "manager_interval_and_watch_combo" {
     try expect(time_regs == 1);
 
     try task_manager.stopTask(task.id.fmt());
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try std.testing.expectEqual(@as(usize, 0), task_manager.watch_map.count());
     try std.testing.expectEqual(@as(usize, 0), task_manager.time_registrations.count());
 }
@@ -2496,7 +2502,7 @@ test "apply_edited_task" {
     try task_manager.beginTask("502", .{});
     try expectError(error.TaskActive, task_manager.applyEditedTask("502", "502", "x"));
     try task_manager.stopTask("502");
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
 
     // A name change applies and the task is unloaded for reload
     try task_manager.applyEditedTask("501", "501", "task-renamed");
@@ -2510,7 +2516,7 @@ test "apply_edited_task" {
 
     // The edited task is loaded again on the next use
     try task_manager.beginTask("501", .{});
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
 
     // An ID change drops the old ID and moves the task data
     try data.writeFile(
@@ -2533,7 +2539,7 @@ test "apply_edited_task" {
 
     // The edited task runs with the new ID
     try task_manager.beginTask("503", .{});
-    try task_manager.waitUntilIdle();
+    try task_manager.waitUntilIdle(idle_timeout);
     try expect(task_manager.datastore.tasks.get("503") != null);
 }
 

@@ -996,14 +996,20 @@ pub const TaskManager = struct {
         t.deinit(self.gpa); // Free task
     }
 
-    /// Wait until the idle condition is signaled
-    pub fn waitUntilIdle(self: *TaskManager) error{Canceled}!void {
+    /// Wait until no tasks are running or waiting.
+    ///
+    /// Returns `error.Timeout` if the tasks don't finish within `timeout`.
+    /// Passing `.none` waits forever.
+    pub fn waitUntilIdle(
+        self: *TaskManager,
+        timeout: std.Io.Timeout,
+    ) error{ Canceled, Timeout }!void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
-        // TODO: add a timeout
+        const deadline = timeout.toDeadline(self.io);
         while (self.schedulers.count() > 0) {
-            try self.idle_cond.wait(self.io, &self.mutex);
+            try self.idle_cond.waitTimeout(self.io, &self.mutex, deadline);
         }
     }
 
