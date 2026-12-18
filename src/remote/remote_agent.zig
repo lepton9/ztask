@@ -33,10 +33,9 @@ const JobEntry = struct {
     queued: bool = false,
     /// Set once the job's result was processed.
     finished: bool = false,
-    /// TODO: rename to retain?
-    /// Whether the manager plans post-job pulls. A finished job then
-    /// keeps its workspace until it is released.
-    post_pull: bool = false,
+    /// Whether the finished job's workspace is retained until the job
+    /// is released, e.g. for post-job pulls.
+    retain: bool = false,
 };
 
 pub const RemoteAgent = struct {
@@ -713,7 +712,7 @@ pub const RemoteAgent = struct {
             .node = .{ .ptr = undefined, .id = msg.job_id },
             .task_id = task_id,
             .workspace = ws,
-            .post_pull = msg.post_pull,
+            .retain = msg.retain,
         };
         entry.node.ptr = &entry.job;
         try self.jobs.put(self.gpa, msg.job_id, entry);
@@ -884,7 +883,7 @@ pub const RemoteAgent = struct {
         self.shutdownSync(msg.job_id);
         if (self.jobs.get(msg.job_id)) |entry| {
             if (self.active_runners.fetchRemove(&entry.node)) |kv| {
-                entry.post_pull = false; // Never collect cancelled run
+                entry.retain = false; // Never collect cancelled run
                 kv.value.forceStop();
                 self.pool.release(kv.value);
                 log.info("Cancelled remote job {x} while running", .{msg.job_id});
@@ -990,13 +989,13 @@ pub const RemoteAgent = struct {
                 self.reportJobEnd(job_id, res.result);
 
                 // Free the job, keeping the workspace of a finished run
-                // whose manager plans post-job pulls.
+                // the manager retains.
                 if (self.jobs.getPtr(job_id)) |e| blk: {
                     const entry = e.*;
                     entry.finished = true;
                     entry.queued = false;
-                    if (entry.post_pull) break :blk;
-                    // Remove if no post-run pull
+                    if (entry.retain) break :blk;
+                    // Remove if not retained
                     _ = self.jobs.remove(job_id);
                     self.destroyJobEntry(entry);
                     self.shutdownSync(job_id);

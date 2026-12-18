@@ -808,7 +808,7 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
         .workspace = .ephemeral,
         .steps = .empty,
         .sync = .pull,
-        .post_pull = true,
+        .retain = true,
     } });
     (try conn.expectNextMsg(.job_start)).deinit();
     (try conn.expectNextMsg(.job_finish)).deinit();
@@ -862,7 +862,7 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
         .workspace = .persistent,
         .steps = .empty,
         .sync = .pull,
-        .post_pull = true,
+        .retain = true,
     } });
     (try conn.expectNextMsg(.job_start)).deinit();
     (try conn.expectNextMsg(.job_finish)).deinit();
@@ -925,7 +925,7 @@ test "remote_sync_ephemeral_pull_lifecycle" {
         .workspace = .ephemeral,
         .sync = .pull,
         .steps = .fromSlice(&slow_steps),
-        .post_pull = true,
+        .retain = true,
     } });
     const started = try conn.expectNextMsg(.job_start);
     defer started.deinit();

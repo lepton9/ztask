@@ -563,7 +563,7 @@ pub const RemoteManager = struct {
         } else null;
         errdefer if (sync_s) |*s| s.deinit(self.gpa);
 
-        const post_pull = (sync_s != null and
+        const retain = (sync_s != null and
             (sync_s.?.direction == .pull or sync_s.?.direction == .both));
 
         const run_job_payload = try protocol.serialize(self.gpa, .{ .run_job = .{
@@ -572,7 +572,7 @@ pub const RemoteManager = struct {
             .job_name = job_name,
             .workspace = if (sync_s) |s| s.mode else .none,
             .sync = if (sync_s) |s| s.direction else null,
-            .post_pull = post_pull,
+            .retain = retain,
             .steps = .fromSlice(steps),
         } });
         errdefer self.gpa.free(run_job_payload);

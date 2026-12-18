@@ -295,10 +295,9 @@ pub const RunJobMsg = struct {
     workspace: WorkspaceMode,
     /// The dispatch's sync plan.
     sync: ?SyncDirection = null,
-    /// TODO: rename to retain?
-    /// Whether the manager plans post-job pulls, retaining the finished
-    /// job's workspace until it is explicitly released.
-    post_pull: bool = false,
+    /// Whether the finished job's workspace is retained on the agent
+    /// until it is explicitly released, e.g. for post-job pulls.
+    retain: bool = false,
     /// The executed steps of this job.
     steps: ListView(task.Step),
 
@@ -1030,20 +1029,20 @@ test "run_job" {
         try expectEqual(planned.sync, planned_parsed.run_job.sync);
     }
 
-    // `post_pull` round-trips in both states
-    inline for (.{ false, true }) |post_pull| {
+    // `retain` round-trips in both states
+    inline for (.{ false, true }) |retain| {
         const planned: RunJobMsg = .{
             .job_id = 113,
             .task_id = "task-111",
             .job_name = "build",
             .workspace = .none,
-            .post_pull = post_pull,
+            .retain = retain,
             .steps = .fromSlice(&steps),
         };
         const planned_serialized = try serialize(gpa, .{ .run_job = planned });
         defer gpa.free(planned_serialized);
         const planned_parsed = try Msg.parse(planned_serialized);
-        try expectEqual(post_pull, planned_parsed.run_job.post_pull);
+        try expectEqual(retain, planned_parsed.run_job.retain);
     }
 }
 
