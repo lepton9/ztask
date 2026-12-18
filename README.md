@@ -220,7 +220,8 @@ Modes:
 - `persistent`: the runner keeps the workspace between runs under its data 
   directory. After the first full transfer, only files whose size, mtime or 
   permissions changed are sent.
-- `none`: no transfer. Usable as a job-level opt-out of a task-level sync.
+- `none`: disable workspace transfers. Usable as a job-level opt-out of a 
+  task-level sync.
 
 Directions:
 - `push` (default): sync the manager directory to the runner before the
@@ -234,6 +235,22 @@ Glob rules: patterns are `/`-separated and relative to `root`. `*`
 matches within a single path segment, `**` crosses segments
 (`src/**`, `**/*.zig`), `?` matches a single character, and a pattern
 without `/` matches that segment at any depth.
+
+### Job artifacts
+
+Declare named files or directories under a job's `artifacts` block:
+
+```yaml
+artifacts:
+  - name: reports
+    path: "build/reports"
+    when: always
+```
+
+Paths are relative to the job workspace and support the glob syntax above.
+A matching directory includes its files recursively. Use `when: success`
+(the default), `on_failure`, or `always` to choose when to collect. Local and 
+remote jobs publish artifacts in the job's run history.
 
 ### Data directory
 
