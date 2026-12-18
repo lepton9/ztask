@@ -1,0 +1,28 @@
+name: "Artifacts"
+id: artifacts
+
+jobs:
+  build:
+    steps:
+      - command: "mkdir -p artifact-output/reports artifact-output/logs"
+      - command: "touch artifact-output/logs/build.log"
+      - command: "touch artifact-output/reports/summary.txt"
+    artifacts:
+      # Collect the whole reports directory after a successful job.
+      - name: reports
+        path: "artifact-output/reports"
+        when: success
+      # Collect matching logs even if a later build step fails.
+      - name: logs
+        path: "artifact-output/logs/*.log"
+        when: always
+
+  remote-build:
+    run_on: "remote:runner1"
+    steps:
+      - command: "mkdir -p remote-artifact-output"
+      - command: "touch remote-artifact-output/summary.txt"
+    artifacts:
+      # Copy this file from the runner's workspace into the job's run history.
+      - name: remote-report
+        path: "remote-artifact-output/summary.txt"
