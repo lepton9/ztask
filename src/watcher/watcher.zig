@@ -84,14 +84,11 @@ pub const Watcher = struct {
             }
             if (!self.running.load(.seq_cst)) break;
 
-            const wait_ns = self.waitTimeNs();
-            if (wait_ns > 0) {
-                // TODO: timedWait was regressed. Fixed in 0.17.0
-                // self.cond.timedWait(&self.mutex, wait_ns) catch {};
-                self.mutex.unlock(self.io);
-                // FIX: temporary sleep
-                std.Io.sleep(self.io, .fromNanoseconds(FILE_POLL_NS), .awake) catch {};
-                self.mutex.lockUncancelable(self.io);
+            const wait = self.waitDuration();
+            if (wait.nanoseconds > 0) {
+                self.cond.waitTimeout(self.io, &self.mutex, .{
+                    .duration = .{ .raw = wait, .clock = .awake },
+                }) catch {};
             }
 
             if (!self.running.load(.seq_cst)) break;
@@ -110,13 +107,13 @@ pub const Watcher = struct {
     }
 
     /// Return the time to sleep between loop cycles.
-    fn waitTimeNs(self: *Watcher) u64 {
-        var best: ?u64 = null;
-        if (self.file_watcher.watchCount() > 0) best = FILE_POLL_NS;
+    fn waitDuration(self: *Watcher) std.Io.Duration {
+        var best_ns: ?u64 = null;
+        if (self.file_watcher.watchCount() > 0) best_ns = FILE_POLL_NS;
         if (self.time_watcher.nextDueInNs()) |t_ns| {
-            best = if (best) |b| @min(b, t_ns) else t_ns;
+            best_ns = if (best_ns) |b| @min(b, t_ns) else t_ns;
         }
-        return best orelse FILE_POLL_NS;
+        return if (best_ns) |b| .fromNanoseconds(b) else .zero;
     }
 
     /// Add a file path for the `FileWatcher` to watch for changes

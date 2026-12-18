@@ -106,10 +106,13 @@ pub fn pollEvents(
     var it = self.watch_list.iterator();
     while (it.next()) |e| switch (e.value_ptr.*) {
         .interval => |*i| {
-            const now = std.Io.Timestamp.now(self.io, .awake);
-            const now_ms = now.toMilliseconds();
+            const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
             if (now_ms < i.next_due_ms) continue;
-            i.next_due_ms = now_ms + @as(i64, @intCast(i.interval_ms));
+            const interval_ms: i64 = @intCast(i.interval_ms);
+            i.next_due_ms = if (now_ms >= i.next_due_ms + interval_ms)
+                now_ms + interval_ms
+            else
+                i.next_due_ms + interval_ms;
             try addEvent(gpa, queue, .{ .registration_id = e.key_ptr.* });
         },
         .time => |*t| {
