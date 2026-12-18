@@ -247,10 +247,10 @@ artifacts:
     when: always
 ```
 
-Paths are relative to the job workspace and support the glob syntax above.
-A matching directory includes its files recursively. Use `when: success`
-(the default), `on_failure`, or `always` to choose when to collect. Local and 
-remote jobs publish artifacts in the job's run history.
+Paths are relative to the job workspace and support the glob syntax above. A 
+matching directory includes its files recursively. Use `when: success` (the 
+default), `failure`, or `always` to choose when to collect. Local and remote 
+jobs publish artifacts in the job's run history.
 
 ### Data directory
 

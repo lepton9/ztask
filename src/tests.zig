@@ -2668,7 +2668,7 @@ test "remote artifacts publish with and without workspace sync" {
             \\        path: "reports/*.txt"
             \\      - name: failure-report
             \\        path: "reports/out.txt"
-            \\        when: on_failure
+            \\        when: failure
             \\      - name: empty
             \\        path: "no-matches"
             \\        when: always

@@ -414,7 +414,7 @@ pub const ArtifactWhen = enum(u8) {
     /// Collect on every terminal result, including failures.
     always = 1,
     /// Collect only when the job failed.
-    on_failure = 2,
+    failure = 2,
 };
 
 /// A declared, named output of a job.
@@ -446,7 +446,7 @@ pub const ArtifactSpec = struct {
         return switch (self.when) {
             .always => true,
             .success => success,
-            .on_failure => !success,
+            .failure => !success,
         };
     }
 };

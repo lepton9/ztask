@@ -337,7 +337,7 @@ fn testSpecs() [4]ArtifactSpec {
         .{ .name = "out", .path = "build/output" },
         .{ .name = "logs", .path = "build/logs/*.log" },
         .{ .name = "src", .path = "src/*.zig", .when = .always },
-        .{ .name = "failed-only", .path = "**", .when = .on_failure },
+        .{ .name = "failed-only", .path = "**", .when = .failure },
     };
 }
 
@@ -384,7 +384,7 @@ test "select_files" {
     try expect(findSelected(files, &specs, "logs", "build/logs/a.log") != null);
     try expect(findSelected(files, &specs, "src", "src/main.zig") != null);
 
-    // Nothing is selected for the on_failure artifact of a success
+    // A successful job skips the failure-only artifact.
     try expect(findSelected(files, &specs, "failed-only", "src/main.zig") == null);
 }
 
@@ -446,7 +446,7 @@ test "collect_selected_artifacts" {
     try utils.expectFile(io, gpa, dest, "logs/build/logs/a.log", "A");
     try utils.expectFile(io, gpa, dest, "src/src/main.zig", "SRC");
 
-    // Nothing was collected for the on_failure artifact
+    // A successful job leaves no files for the failure-only artifact.
     const missing = try std.fs.path.join(gpa, &.{ dest, "failed-only" });
     defer gpa.free(missing);
     try expect(std.Io.Dir.cwd().statFile(io, missing, .{}) == error.FileNotFound);
