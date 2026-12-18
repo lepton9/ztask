@@ -38,74 +38,6 @@ const InboundFrame = union(enum) {
     },
 };
 
-const DeadlineEvent = union(enum) { elapsed: u8 };
-
-// TODO: replace with timed wait
-const DeadlineTimer = struct {
-    io: std.Io,
-    notify: Notify,
-    select: std.Io.Select(DeadlineEvent) = undefined,
-    buffer: [1]DeadlineEvent = undefined,
-    thread: ?std.Thread = null,
-    deadline_ms: ?i64 = null,
-
-    const SleepContext = struct {
-        io: std.Io,
-        deadline_ms: i64,
-    };
-
-    fn init(self: *DeadlineTimer, io: std.Io, notify: Notify) void {
-        self.* = .{ .io = io, .notify = notify };
-        self.select = .init(io, &self.buffer);
-    }
-
-    fn setDeadline(self: *DeadlineTimer, deadline_ms: ?i64) void {
-        if (self.deadline_ms == deadline_ms) return;
-        self.cancel();
-        const deadline = deadline_ms orelse return;
-        self.select = .init(self.io, &self.buffer);
-        self.select.concurrent(.elapsed, sleepUntil, .{SleepContext{
-            .io = self.io,
-            .deadline_ms = deadline,
-        }}) catch |err| {
-            log.warn("Failed to arm deadline timer: {s}", .{@errorName(err)});
-            return;
-        };
-        self.deadline_ms = deadline;
-        self.thread = std.Thread.spawn(.{}, wait, .{self}) catch |err| {
-            log.warn("Failed to spawn deadline timer thread: {s}", .{@errorName(err)});
-            self.select.cancelDiscard();
-            self.deadline_ms = null;
-            return;
-        };
-    }
-
-    fn cancel(self: *DeadlineTimer) void {
-        if (self.thread) |thread| {
-            self.select.cancelDiscard();
-            thread.join();
-            self.thread = null;
-        }
-        self.deadline_ms = null;
-    }
-
-    fn sleepUntil(ctx: SleepContext) u8 {
-        const now_ms = std.Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
-        const wait_ms = @max(0, ctx.deadline_ms - now_ms);
-        std.Io.sleep(ctx.io, .fromMilliseconds(wait_ms), .awake) catch {};
-        return 0;
-    }
-
-    fn wait(self: *DeadlineTimer) void {
-        var events: [1]DeadlineEvent = undefined;
-        const n = self.select.queue.get(self.io, &events, 1) catch return;
-        if (n == 1) {
-            self.deadline_ms = null;
-            self.notify.callback(self.notify.ptr);
-        }
-    }
-};
-
 /// Incoming-frame sink of the agent workers: stamp frames with the
 /// agent socket and queue them for the manager loop.
 fn pushIncoming(
@@ -401,7 +333,6 @@ pub const RemoteManager = struct {
     thread: ?std.Thread = null,
     /// Cancelable worker thread accepting incoming agent connections.
     accept_future: ?std.Io.Future(void) = null,
-    deadline_timer: DeadlineTimer,
 
     /// Connected remote agents.
     agents: std.AutoHashMapUnmanaged(std.Io.net.Socket.Handle, AgentHandle),
@@ -429,11 +360,9 @@ pub const RemoteManager = struct {
             .agents = .{},
             .incoming_frames = .init(io),
             .commands = .init(io),
-            .deadline_timer = undefined,
         };
         manager.incoming_frames.setNotify(.{ .ptr = manager, .callback = notify });
         manager.commands.setNotify(.{ .ptr = manager, .callback = notify });
-        manager.deadline_timer.init(io, .{ .ptr = manager, .callback = notify });
         return manager;
     }
 
@@ -500,7 +429,6 @@ pub const RemoteManager = struct {
 
     /// Release the accept worker, listener and agent connections.
     fn teardown(self: *RemoteManager) void {
-        self.deadline_timer.cancel();
         if (self.accept_future) |*future| {
             future.cancel(self.io);
             self.accept_future = null;
@@ -551,11 +479,20 @@ pub const RemoteManager = struct {
             self.dispatchJobs() catch |err|
                 log.err("Failed to dispatch remote jobs: {s}", .{@errorName(err)});
             self.sweepSyncs();
-            self.refreshDeadlineTimer();
 
+            // Wait if there is work to do
             self.mutex.lockUncancelable(self.io);
-            while (self.running.load(.seq_cst) and !self.work_pending.swap(false, .seq_cst)) {
-                self.cond.wait(self.io, &self.mutex) catch break;
+            while (self.running.load(.seq_cst) and
+                !self.work_pending.swap(false, .seq_cst))
+            {
+                self.cond.waitTimeout(
+                    self.io,
+                    &self.mutex,
+                    self.waitTimeout(),
+                ) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => break,
+                };
             }
             self.mutex.unlock(self.io);
         }
@@ -1121,10 +1058,20 @@ pub const RemoteManager = struct {
         }
     }
 
-    /// Arm the deadline timer for the earliest queue deadline or
-    /// transfer stall deadline.
-    fn refreshDeadlineTimer(self: *RemoteManager) void {
+    /// The timeout for the manager loop's next condition wait.
+    fn waitTimeout(self: *RemoteManager) std.Io.Timeout {
+        const deadline_ms = self.nextDeadlineMs() orelse return .none;
         const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        const wait_ms = @max(0, deadline_ms - now_ms);
+        return .{ .duration = .{
+            .raw = .fromMilliseconds(wait_ms),
+            .clock = .awake,
+        } };
+    }
+
+    /// Find the earliest pending deadline, or null when nothing
+    /// expires.
+    fn nextDeadlineMs(self: *RemoteManager) ?i64 {
         var min = struct {
             time: ?i64 = null,
             fn set(s: *@This(), t: i64) void {
@@ -1150,14 +1097,7 @@ pub const RemoteManager = struct {
             if (!entry.value_ptr.awaiting_close) continue;
             min.set(entry.value_ptr.close_started_ms + CLOSE_ACK_TIMEOUT_MS);
         }
-        const deadline = min.time orelse {
-            self.deadline_timer.cancel();
-            return;
-        };
-        if (self.deadline_timer.deadline_ms) |armed| {
-            if (armed > now_ms and armed <= deadline) return;
-        }
-        self.deadline_timer.setDeadline(deadline);
+        return min.time;
     }
 
     /// Process a single dispatch request. Takes ownership of `req`.
