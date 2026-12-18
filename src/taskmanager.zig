@@ -884,6 +884,12 @@ pub const TaskManager = struct {
                 self.gpa.free(e.task_id);
                 owned = false;
             },
+            .artifacts_pulled => |e| {
+                const sched = self.getScheduler(e.task_id) orelse return;
+                sched.onRemoteArtifacts(e.dispatch_id, e.success, e.workspace);
+                self.gpa.free(e.task_id);
+                owned = false;
+            },
             .sync_progress => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
                 self.publishEvent(.{ .sync_progress = .{

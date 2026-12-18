@@ -2,7 +2,9 @@ const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
 const protocol = @import("protocol.zig");
 const sync = @import("sync.zig");
+pub const ArtifactWorkspace = sync.fs.Workspace;
 const data = @import("../data.zig");
+const artifacts = @import("../artifacts.zig");
 const paths = @import("../paths.zig");
 
 const task = @import("../types/task.zig");
@@ -78,6 +80,32 @@ fn workerExited(opq: *anyopaque, kind: Connection.WorkerKind) void {
     RemoteManager.notify(opq);
 }
 
+pub const ArtifactPull = struct {
+    specs: []const task.ArtifactSpec,
+    store: []const u8,
+
+    fn dupe(self: ArtifactPull, gpa: Allocator) error{OutOfMemory}!ArtifactPull {
+        const store = try gpa.dupe(u8, self.store);
+        errdefer gpa.free(store);
+        const specs = try gpa.alloc(task.ArtifactSpec, self.specs.len);
+        var filled: usize = 0;
+        errdefer {
+            for (specs[0..filled]) |spec| spec.deinit(gpa);
+            gpa.free(specs);
+        }
+        for (self.specs, specs) |spec, *copy| {
+            copy.* = try spec.dupe(gpa);
+            filled += 1;
+        }
+        return .{ .specs = specs, .store = store };
+    }
+
+    fn deinit(self: ArtifactPull, gpa: Allocator) void {
+        task.freeArtifactSpecs(gpa, self.specs);
+        gpa.free(self.store);
+    }
+};
+
 /// A queued remote job dispatch.
 pub const DispatchRequest = struct {
     /// Globally unique dispatch id, used as the protocol job id.
@@ -97,6 +125,12 @@ pub const DispatchRequest = struct {
     deadline_ms: ?i64 = null,
     /// Owned copy of the sync inputs.
     sync: ?SyncSpec = null,
+    /// Owned collection inputs and, after commit, the downloaded tree.
+    artifact_pull: ?ArtifactPull = null,
+    /// Workspace of the downloaded artifact.
+    artifact_workspace: ?sync.fs.Workspace = null,
+    /// The terminal outcome of the remote job run.
+    job_success: bool = false,
     /// Queued post-job phases in execution order.
     post_job: [2]PostJobPhase = .{ .none, .none },
     /// Number of queued post-job phases.
@@ -110,7 +144,7 @@ pub const DispatchRequest = struct {
     /// Whether the job result event was already emitted.
     result_emitted: bool = false,
 
-    const PostJobPhase = enum { none, workspace_pull };
+    const PostJobPhase = enum { none, workspace_pull, artifacts };
 
     /// Queue `phase` to be executed after the queued phases.
     fn pushPhase(self: *DispatchRequest, phase: PostJobPhase) void {
@@ -142,6 +176,11 @@ pub const DispatchRequest = struct {
         if (self.agent.addr) |addr| gpa.free(addr);
         if (self.run_job_payload) |payload| gpa.free(payload);
         if (self.sync) |s| s.deinit(gpa);
+        if (self.artifact_pull) |pull| pull.deinit(gpa);
+        if (self.artifact_workspace) |workspace| {
+            var owned = workspace;
+            owned.deinit();
+        }
     }
 
     /// Whether the job was dispatched over the agent socket `fd`.
@@ -171,7 +210,7 @@ fn syncProducerDoneHook(ptr: *anyopaque, t: *sync.Transfer) void {
 }
 
 /// Kind of a tracked transfer leg.
-const LegKind = enum { workspace };
+const LegKind = enum { workspace, artifacts };
 
 /// Immutable fields of a transfer's sync events.
 const SyncLabel = struct {
@@ -253,6 +292,13 @@ pub const RemoteEvent = union(enum) {
         /// Owned result.
         result: ExecResult,
     },
+    artifacts_pulled: struct {
+        /// Owned copy of the task id the job belongs to.
+        task_id: []u8,
+        dispatch_id: u64,
+        success: bool,
+        workspace: ?ArtifactWorkspace,
+    },
     sync_progress: struct {
         /// Owned copy of the task id the job belongs to.
         task_id: []u8,
@@ -286,6 +332,13 @@ pub const RemoteEvent = union(enum) {
                 gpa.free(e.task_id);
                 var result = e.result;
                 result.deinit(gpa);
+            },
+            .artifacts_pulled => |e| {
+                gpa.free(e.task_id);
+                if (e.workspace) |workspace| {
+                    var owned = workspace;
+                    owned.deinit();
+                }
             },
             .sync_progress => |e| gpa.free(e.task_id),
         }
@@ -554,6 +607,7 @@ pub const RemoteManager = struct {
         agent: RemoteRunSpec,
         steps: []const task.Step,
         sync_spec: ?SyncSpec,
+        artifact_pull: ?ArtifactPull,
     ) error{ OutOfMemory, FrameTooLarge, Closed }!u64 {
         const dispatch_id = self.next_dispatch_id.fetchAdd(1, .monotonic);
 
@@ -563,7 +617,10 @@ pub const RemoteManager = struct {
         } else null;
         errdefer if (sync_s) |*s| s.deinit(self.gpa);
 
-        const retain = (sync_s != null and
+        const pull = if (artifact_pull) |inputs| try inputs.dupe(self.gpa) else null;
+        errdefer if (pull) |inputs| inputs.deinit(self.gpa);
+
+        const retain = pull != null or (sync_s != null and
             (sync_s.?.direction == .pull or sync_s.?.direction == .both));
 
         const run_job_payload = try protocol.serialize(self.gpa, .{ .run_job = .{
@@ -599,6 +656,7 @@ pub const RemoteManager = struct {
             .agent = .{ .name = agent_name, .addr = agent_addr },
             .run_job_payload = run_job_payload,
             .sync = sync_s,
+            .artifact_pull = pull,
         } });
         return dispatch_id;
     }
@@ -798,6 +856,7 @@ pub const RemoteManager = struct {
             return;
         }
         req.result_emitted = true;
+        req.job_success = msg.success;
 
         errdefer if (self.dispatched_jobs.fetchRemove(msg.job_id)) |kv| {
             var dropped = kv.value;
@@ -823,9 +882,20 @@ pub const RemoteManager = struct {
 
         if (sync_pull) req.pushPhase(.workspace_pull);
 
+        if (req.artifact_pull) |pull| for (pull.specs) |artifact| {
+            if (!artifacts.isActive(artifact, msg.success)) continue;
+            req.pushPhase(.artifacts);
+            break;
+        };
+        self.advancePostJob(agent, msg.job_id);
+    }
+
+    fn advancePostJob(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        const req = self.dispatched_jobs.getPtr(job_id) orelse return;
         switch (req.nextPhase()) {
-            .workspace_pull => return self.startSyncPull(agent, msg.job_id),
-            .none => return self.finishPostJob(agent, msg.job_id),
+            .workspace_pull => self.startSyncPull(agent, job_id),
+            .artifacts => self.startArtifactPull(agent, job_id),
+            .none => self.finishPostJob(agent, job_id),
         }
     }
 
@@ -845,10 +915,7 @@ pub const RemoteManager = struct {
             // Only the positive close acknowledgment advances the phases
             if (!msg.ok) return;
             entry.awaiting_close = false;
-            switch (entry.nextPhase()) {
-                .none => return self.finishPostJob(agent, msg.job_id),
-                .workspace_pull => unreachable,
-            }
+            return self.advancePostJob(agent, msg.job_id);
         }
         if (!self.syncs.contains(msg.job_id)) return;
         if (!msg.ok) return self.failSyncedDispatch(
@@ -963,16 +1030,41 @@ pub const RemoteManager = struct {
         const recv = st.receiver() orelse return;
         const ok = recv.commit();
 
-        self.emitSyncTerminal(st, if (ok) .finished else .failed);
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse {
+            self.emitSyncTerminal(st, if (ok) .finished else .failed);
+            return;
+        };
+        const downloaded = st.state != null and syncLabel(st).leg == .artifacts;
+        const kept = if (ok and downloaded and recv.files != 0)
+            self.keepArtifactDownload(entry, recv)
+        else
+            true;
 
-        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        self.emitSyncTerminal(st, if (ok and kept) .finished else .failed);
+        self.closePull(entry);
+    }
+
+    fn keepArtifactDownload(self: *RemoteManager, entry: *DispatchRequest, recv: *sync.Receiver) bool {
+        entry.artifact_workspace = sync.fs.Workspace.adopt(
+            self.io,
+            self.gpa,
+            &recv.workspace,
+        ) catch |err| {
+            log.warn("Failed to hand off artifact download for job '{s}': {s}", .{
+                entry.job_name,
+                @errorName(err),
+            });
+            return false;
+        };
+        return true;
+    }
+
+    fn closePull(self: *RemoteManager, entry: *DispatchRequest) void {
         const fd = entry.agent_fd orelse return;
         const agent = self.agents.getPtr(fd) orelse return;
-
-        // Close the leg and wait for acknowledgment
         entry.awaiting_close = true;
         entry.close_started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
-        self.sendSyncEnd(agent, job_id);
+        self.sendSyncEnd(agent, entry.dispatch_id);
     }
 
     /// Tell the agent a pull transfer is done and its sender can stop.
@@ -1018,8 +1110,10 @@ pub const RemoteManager = struct {
             const agent = self.findAgent(req.agent);
 
             if (agent) |a| {
-                // Check if in-flight workspace transfers for the agent
-                if (req.sync != null and self.agentBusySync(a)) {
+                // Check if there are in-flight workspace transfers for the agent
+                if ((req.sync != null and self.agentBusySync(a)) or
+                    self.hasArtifactWorkspaceConflict(a, &req))
+                {
                     // Wait for the transfer to be completed before dispatching
                     req.deadline_ms = null;
                     self.dispatch_queue.append(self.gpa, req) catch |err| {
@@ -1181,8 +1275,6 @@ pub const RemoteManager = struct {
     ) !*sync.Transfer {
         std.debug.assert(direction != .both);
         const job_id = entry.dispatch_id;
-        if (self.syncs.contains(job_id)) return error.SyncAlreadyActive;
-
         var roles = roles_in;
         var consumed = false;
         errdefer {
@@ -1191,6 +1283,8 @@ pub const RemoteManager = struct {
                 if (roles.sender) |*s| s.deinit();
             }
         }
+
+        if (self.syncs.contains(job_id)) return error.SyncAlreadyActive;
 
         const st = blk: {
             const wire_link = try sync.WireLink.init(
@@ -1284,6 +1378,7 @@ pub const RemoteManager = struct {
             direction,
             spec.mode,
             spec.exclude,
+            null,
         );
     }
 
@@ -1295,6 +1390,7 @@ pub const RemoteManager = struct {
         direction: SyncDirection,
         mode: SyncMode,
         exclude: []const []const u8,
+        include: ?[]const []const u8,
     ) !void {
         const job_id = entry.dispatch_id;
 
@@ -1323,6 +1419,7 @@ pub const RemoteManager = struct {
             .mode = mode,
             .direction = direction,
             .exclude = .fromSlice(exclude),
+            .include = if (include) |patterns| .fromSlice(patterns) else null,
         } });
         errdefer self.gpa.free(begin);
         try self.sendMessageOwned(agent, begin);
@@ -1370,16 +1467,73 @@ pub const RemoteManager = struct {
                 null,
                 0,
             );
-            if (self.dispatched_jobs.fetchRemove(job_id)) |kv| {
-                var req = kv.value;
-                self.dropDispatchEntry(&req);
-            }
-            // Tell the agent to not expect a pull
-            self.sendReleaseJob(agent, job_id);
+            self.advancePostJob(agent, job_id);
             return;
         };
         self.announceSyncTransfer(agent, entry, .pull) catch |err|
             return self.failSyncedDispatchErr(job_id, "failed to start the workspace transfer", err);
+    }
+
+    /// Start the artifact pull for the given job.
+    fn startArtifactPull(self: *RemoteManager, agent: *AgentHandle, job_id: u64) void {
+        self.beginArtifactPull(agent, job_id) catch |err| {
+            const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+            log.warn("Failed to start artifact pull for job '{s}': {s}", .{
+                entry.job_name,
+                @errorName(err),
+            });
+            if (self.syncs.contains(job_id)) return self.failSyncedDispatchErr(
+                job_id,
+                "failed to start the artifact pull",
+                err,
+            );
+
+            self.advancePostJob(agent, job_id);
+        };
+    }
+
+    fn beginArtifactPull(self: *RemoteManager, agent: *AgentHandle, job_id: u64) !void {
+        const entry = self.dispatched_jobs.getPtr(job_id) orelse return;
+        const pull = entry.artifact_pull orelse unreachable;
+        var include: std.ArrayList([]const u8) = .empty;
+        defer include.deinit(self.gpa);
+        for (pull.specs) |spec| {
+            if (!artifacts.isActive(spec, entry.job_success)) continue;
+            try include.append(self.gpa, spec.path);
+        }
+
+        const mode: SyncMode = if (entry.sync) |spec| spec.mode else .none;
+        const roles = try self.artifactRoles(entry, pull.store);
+        _ = try self.trackTransfer(agent, entry, .artifacts, .pull, mode, roles, .requests);
+        try self.announceTransfer(agent, entry, .pull, mode, &.{}, include.items);
+    }
+
+    /// Returns the transfer roles for receiving artifacts for a job.
+    fn artifactRoles(
+        self: *RemoteManager,
+        entry: *const DispatchRequest,
+        store: []const u8,
+    ) !sync.Transfer.Roles {
+        const scratch = try std.fmt.allocPrint(
+            self.gpa,
+            "{s}.pull-{x}",
+            .{ store, entry.dispatch_id },
+        );
+        defer self.gpa.free(scratch);
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(scratch)) |parent| try cwd.createDirPath(self.io, parent);
+        try cwd.createDir(self.io, scratch, .default_dir);
+        var ws = sync.fs.Workspace.init(self.io, self.gpa, scratch, .ephemeral) catch |err| {
+            cwd.deleteTree(self.io, scratch) catch {};
+            return err;
+        };
+        errdefer ws.deinit();
+        return .{ .receiver = try .init(self.io, self.gpa, ws, .{
+            .task_id = entry.task_id,
+            .job_name = entry.job_name,
+            .request_all_manifest_files = true,
+            .deletes = false,
+        }) };
     }
 
     /// Release a finished job whose post-job phases all completed.
@@ -1488,6 +1642,28 @@ pub const RemoteManager = struct {
         }
     }
 
+    /// Return whether the queued job would share a persistent workspace with
+    /// an in-flight dispatch on the same agent when either has artifact
+    /// collection configured.
+    fn hasArtifactWorkspaceConflict(
+        self: *RemoteManager,
+        agent: *const AgentHandle,
+        request: *const DispatchRequest,
+    ) bool {
+        const spec = request.sync orelse return false;
+        if (spec.mode != .persistent) return false;
+        var it = self.dispatched_jobs.valueIterator();
+        while (it.next()) |active| {
+            if (!active.sentOver(agent.fd())) continue;
+            if (active.artifact_pull == null and request.artifact_pull == null) continue;
+            const active_sync = active.sync orelse continue;
+            if (active_sync.mode != .persistent) continue;
+            if (std.mem.eql(u8, active.task_id, request.task_id) and
+                std.mem.eql(u8, active.job_name, request.job_name)) return true;
+        }
+        return false;
+    }
+
     /// Whether the agent has an in-flight workspace transfer.
     fn agentBusySync(self: *RemoteManager, agent: *const AgentHandle) bool {
         var it = self.syncs.iterator();
@@ -1574,6 +1750,15 @@ pub const RemoteManager = struct {
             defer st.deinit(self.gpa);
             self.emitSyncTerminal(st, .failed);
         }
+        if (self.dispatched_jobs.getPtr(job_id)) |entry| {
+            if (entry.currentPhase() != .none and !entry.awaiting_close) {
+                log.warn("Post-job pull for '{s}' failed: {s} ({?s})", .{
+                    entry.job_name, message, if (err) |e| @errorName(e) else null,
+                });
+                self.closePull(entry);
+                return;
+            }
+        }
         const kv = self.dispatched_jobs.fetchRemove(job_id) orelse return;
         var req = kv.value;
         if (err) |e| {
@@ -1591,7 +1776,7 @@ pub const RemoteManager = struct {
             });
         }
         // Tell the agent to tear the job as well
-        if (self.findAgent(req.agent)) |agent| self.sendReleaseJob(agent, job_id);
+        if (req.agent_fd) |fd| if (self.agents.getPtr(fd)) |agent| self.sendReleaseJob(agent, job_id);
 
         if (req.currentPhase() != .none or req.awaiting_close) {
             return self.dropDispatchEntry(&req);
@@ -1631,7 +1816,7 @@ pub const RemoteManager = struct {
         }
         if (self.dispatched_jobs.fetchRemove(job_id)) |kv| {
             var req = kv.value;
-            const agent = self.findAgent(req.agent);
+            const agent = if (req.agent_fd) |fd| self.agents.getPtr(fd) else null;
             self.dropDispatchEntry(&req);
             if (agent) |a| self.sendReleaseJob(a, job_id);
         }
@@ -1775,8 +1960,19 @@ pub const RemoteManager = struct {
         self.emitEvent(event) catch {};
     }
 
-    /// Free a removed dispatch entry.
+    /// Finish an artifact obligation and free the removed dispatch entry.
     fn dropDispatchEntry(self: *RemoteManager, req: *DispatchRequest) void {
+        if (req.artifact_pull != null and req.result_emitted) {
+            const event: RemoteEvent = .{ .artifacts_pulled = .{
+                .task_id = req.task_id,
+                .dispatch_id = req.dispatch_id,
+                .success = req.job_success,
+                .workspace = req.artifact_workspace,
+            } };
+            req.task_id = &.{};
+            req.artifact_workspace = null;
+            self.emitEvent(event) catch {};
+        }
         req.deinit(self.gpa);
     }
 
@@ -1804,7 +2000,7 @@ pub const RemoteManager = struct {
             } else break;
             const kv = self.dispatched_jobs.fetchRemove(job_id) orelse continue;
             var req = kv.value;
-            if (req.currentPhase() != .none or req.awaiting_close) {
+            if (req.result_emitted or req.currentPhase() != .none) {
                 self.dropDispatchEntry(&req);
                 continue;
             }
@@ -2076,7 +2272,7 @@ test "sync_transfer_persistent_serves_requests" {
     try expect(st.sender().?.bytes_total.? == 4 + content.len);
 }
 
-test "pull_disconnect_reports_only_the_sync_terminal" {
+test "pull disconnect settles pending artifacts without repeating the job result" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
@@ -2113,9 +2309,16 @@ test "pull_disconnect_reports_only_the_sync_terminal" {
             .direction = .pull,
         },
         .agent_fd = fdHandle(1),
+        .result_emitted = true,
+        .job_success = true,
+        .artifact_pull = try (ArtifactPull{
+            .specs = &.{.{ .name = "output", .path = "out.txt" }},
+            .store = dest_root,
+        }).dupe(gpa),
     };
     // The job finished and its result was emitted before the pull
     req.pushPhase(.workspace_pull);
+    req.pushPhase(.artifacts);
     _ = req.nextPhase();
     try manager.dispatched_jobs.put(manager.gpa, 7, req);
 
@@ -2126,6 +2329,7 @@ test "pull_disconnect_reports_only_the_sync_terminal" {
     // The pull reports its own terminal event; no job result is
     // emitted a second time.
     var saw_failed = false;
+    var settled_artifacts = false;
     while (sink.queue.pop()) |event| {
         defer event.deinit(gpa);
         switch (event) {
@@ -2134,11 +2338,16 @@ test "pull_disconnect_reports_only_the_sync_terminal" {
                 try expect(p.direction == .pull);
                 saw_failed = true;
             },
+            .artifacts_pulled => |pulled| {
+                try expect(!settled_artifacts);
+                try expect(pulled.dispatch_id == 7 and pulled.success and pulled.workspace == null);
+                settled_artifacts = true;
+            },
             .job_finished => return error.Unexpected,
             else => {},
         }
     }
-    try expect(saw_failed);
+    try expect(saw_failed and settled_artifacts);
 }
 
 test "sync_transfer_persistent_multi_page_manifest" {
@@ -2532,7 +2741,7 @@ test "sync_stall_reaper_fails_and_disconnects" {
                 try expectEqualStrings("stall-task", progress.task_id);
                 sync_failed_count += 1;
             },
-            .job_started, .job_output => {},
+            .job_started, .job_output, .artifacts_pulled => {},
         }
     }
     try expect(sync_failed_count == 2);

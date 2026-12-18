@@ -36,6 +36,14 @@ pub fn freeSelectedFiles(gpa: std.mem.Allocator, files: []SelectedFile) void {
     if (files.len > 0) gpa.free(files);
 }
 
+pub fn isActive(spec: ArtifactSpec, success: bool) bool {
+    if (!spec.isSelected(success)) return false;
+    paths.validateComponent(spec.name) catch return false;
+    return true;
+}
+
+const CopyPolicy = enum { best_effort, strict };
+
 /// Walk the workspace and collect the files selected by the artifact globs.
 ///
 /// `excludes` holds `/`-separated workspace-relative directory prefixes
@@ -48,12 +56,23 @@ pub fn selectFiles(
     excludes: []const []const u8,
     success: bool,
 ) error{ OutOfMemory, Canceled }![]SelectedFile {
+    return selectFilesWithPolicy(io, gpa, workspace, specs, excludes, success, .best_effort);
+}
+
+fn selectFilesWithPolicy(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    workspace: *const std.Io.Dir,
+    specs: []const ArtifactSpec,
+    excludes: []const []const u8,
+    success: bool,
+    comptime policy: CopyPolicy,
+) ![]SelectedFile {
     // Indices of the specs active for the outcome
     var active: std.ArrayList(usize) = .empty;
     defer active.deinit(gpa);
     for (specs, 0..) |spec, i| {
-        if (!spec.isSelected(success)) continue;
-        paths.validateComponent(spec.name) catch continue;
+        if (!isActive(spec, success)) continue;
         try active.append(gpa, i);
     }
     if (active.items.len == 0) return &.{};
@@ -72,11 +91,12 @@ pub fn selectFiles(
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => {
+                if (policy == .strict) return err;
                 log.warn("Failed to walk artifact workspace: {s}", .{@errorName(err)});
                 continue;
             },
         } orelse break;
-        try selectEntry(io, gpa, workspace, specs, active.items, excludes, entry, &files);
+        try selectEntry(io, gpa, workspace, specs, active.items, excludes, entry, &files, policy);
     }
 
     return try files.toOwnedSlice(gpa);
@@ -93,15 +113,15 @@ fn selectEntry(
     excludes: []const []const u8,
     entry: std.Io.Dir.Walker.Entry,
     files: *std.ArrayList(SelectedFile),
-) error{ OutOfMemory, Canceled }!void {
+    comptime policy: CopyPolicy,
+) !void {
     if (entry.kind != .file) return;
 
     const entry_path_wire = try paths.toWireRelPath(gpa, entry.path);
     defer gpa.free(entry_path_wire);
     if (isExcluded(excludes, entry_path_wire)) return;
 
-    // A stat failure skips the file for the remaining specs, but specs
-    // that matched before the failure keep their recorded entry.
+    // Stat each file once, after finding its first matching declaration.
     var size: ?u64 = null;
     for (active) |i| {
         const spec = specs[i];
@@ -110,6 +130,7 @@ fn selectEntry(
         // Lazily check the file size
         if (size == null) {
             const stat = workspace.statFile(io, entry.path, .{}) catch |err| {
+                if (policy == .strict) return err;
                 if (err == error.Canceled) return error.Canceled;
                 log.warn(
                     "Failed to stat artifact file '{s}': {s}",
@@ -141,6 +162,31 @@ pub fn collect(
     specs: []const ArtifactSpec,
     success: bool,
 ) error{ OutOfMemory, Canceled }!?[]ArtifactRecord {
+    return collectFromTree(io, gpa, workspace, dest_dir, specs, success, .best_effort);
+}
+
+/// Materialize a downloaded tree into a staging directory. A failed
+/// copy aborts publication of the stage.
+pub fn collectDownloaded(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    workspace: []const u8,
+    dest_dir: []const u8,
+    specs: []const ArtifactSpec,
+    success: bool,
+) !?[]ArtifactRecord {
+    return collectFromTree(io, gpa, workspace, dest_dir, specs, success, .strict);
+}
+
+fn collectFromTree(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    workspace: []const u8,
+    dest_dir: []const u8,
+    specs: []const ArtifactSpec,
+    success: bool,
+    comptime policy: CopyPolicy,
+) !?[]ArtifactRecord {
     var excludes: []const []const u8 = &.{};
     const dest_prefix = try dirPrefixIn(gpa, workspace, dest_dir);
     defer if (dest_prefix) |prefix| gpa.free(prefix);
@@ -150,9 +196,10 @@ pub fn collect(
     var dir = cwd.openDir(io, workspace, .{
         .iterate = true,
     }) catch |err| switch (err) {
-        error.FileNotFound => return null,
+        error.FileNotFound => if (policy == .strict) return err else return null,
         error.Canceled => return error.Canceled,
         else => {
+            if (policy == .strict) return err;
             log.warn(
                 "Failed to open artifact workspace '{s}': {s}",
                 .{ workspace, @errorName(err) },
@@ -162,7 +209,7 @@ pub fn collect(
     };
     defer dir.close(io);
 
-    const files = try selectFiles(io, gpa, &dir, specs, excludes, success);
+    const files = try selectFilesWithPolicy(io, gpa, &dir, specs, excludes, success, policy);
     defer freeSelectedFiles(gpa, files);
     if (files.len == 0) return null;
 
@@ -174,6 +221,7 @@ pub fn collect(
     for (files) |file| {
         const name = specs[file.spec_index].name;
         storeOne(io, gpa, &dir, dest_dir, name, file) catch |err| {
+            if (policy == .strict) return err;
             if (err == error.Canceled) return error.Canceled;
             log.warn(
                 "Failed to collect artifact '{s}' file '{s}': {s}",
@@ -245,19 +293,7 @@ pub fn buildRecords(
     return try records.toOwnedSlice(gpa);
 }
 
-/// Check whether a `/`-separated workspace path is selected by an
-/// artifact glob.
-///
-/// The path itself is matched, and so are its ancestor directories.
-pub fn matchesGlob(pattern: []const u8, path: []const u8) bool {
-    if (glob.match(pattern, path)) return true;
-    var start: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, path, start, '/')) |slash| {
-        if (glob.match(pattern, path[0..slash])) return true;
-        start = slash + 1;
-    }
-    return false;
-}
+pub const matchesGlob = glob.matchPathOrAncestor;
 
 /// The directory as a `/`-separated path relative to the workspace, or
 /// null when the directory is not inside the workspace.

@@ -472,9 +472,6 @@ pub const RemoteAgent = struct {
                 };
             },
             .pull => blk: {
-                // TODO: create the workspace if not retained?
-                // Sent a pull request without a run_job
-
                 // A pull collects the outputs of the retained job.
                 const entry = self.jobs.getPtr(msg.job_id) orelse {
                     log.warn("Rejected pull for job {x} without a retained job", .{msg.job_id});
@@ -488,22 +485,30 @@ pub const RemoteAgent = struct {
                     log.warn("Rejected pull for job {x} with a mismatching identity", .{msg.job_id});
                     return error.WorkspaceMismatch;
                 }
-                const root = try sync.pullSource(
-                    self.gpa,
-                    &self.workspaces,
-                    msg.mode,
-                    msg.task_id,
-                    msg.job_name,
-                    msg.job_id,
-                );
-                defer self.gpa.free(root);
+
+                if (!entry.*.retain or entry.*.workspace.lifetime !=
+                    workspace.Lifetime.fromWorkspaceMode(msg.mode)) return error.WorkspaceMismatch;
+
                 const exclude = try sync.fs.dupeListViewStr(self.gpa, msg.exclude);
                 defer sync.fs.freeListViewStr(self.gpa, exclude);
-                break :blk .{ .sender = try .init(self.io, self.gpa, root, exclude) };
+                var sender = try sync.Sender.init(self.io, self.gpa, entry.*.workspace.root(), exclude);
+                errdefer sender.deinit();
+                if (msg.include) |include| try sender.setInclude(include);
+                break :blk .{ .sender = sender };
             },
             .both => return error.UnsupportedDirection,
         };
 
+        errdefer {
+            if (roles.receiver) |receiver| {
+                var owned = receiver;
+                owned.deinit();
+            }
+            if (roles.sender) |sender| {
+                var owned = sender;
+                owned.deinit();
+            }
+        }
         return try sync.Transfer.init(self.io, self.gpa, roles, .{
             .id = msg.job_id,
             .link = wire_link.link(),

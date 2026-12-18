@@ -805,13 +805,11 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
 
     const job_id: u64 = 500;
 
-    // TODO: run is needed before doing a pull sync sync.
-    // The job needs to be retained on the agent before sync.
     try conn.send(.{ .run_job = .{
         .job_id = job_id,
         .task_id = task_id,
         .job_name = job_name,
-        .workspace = .ephemeral,
+        .workspace = .persistent,
         .steps = .empty,
         .sync = .pull,
         .retain = true,
@@ -1247,6 +1245,7 @@ test "remote_job_with_sync" {
         agent_spec,
         &steps,
         .{ .root = source_root, .mode = .ephemeral, .direction = .push },
+        null,
     );
 
     var finished = try events.waitJobFinished(io);
@@ -1264,6 +1263,7 @@ test "remote_job_with_sync" {
         agent_spec,
         &steps,
         .{ .root = missing, .mode = .ephemeral, .direction = .push },
+        null,
     );
     var failed = try events.waitJobFinished(io);
     defer failed.deinit(gpa);
@@ -1313,6 +1313,7 @@ test "remote_sync_persistent_interrupted_by_disconnect" {
         agent_spec,
         &steps,
         .{ .root = source_root, .mode = .persistent, .direction = .push },
+        null,
     );
 
     // The transfer is tracked and started
@@ -1378,6 +1379,7 @@ test "remote_sync_persistent_interrupted_by_disconnect" {
         agent_spec,
         &steps,
         .{ .root = source_root, .mode = .persistent, .direction = .push },
+        null,
     );
     var finished = try events.waitJobFinished(io);
     defer finished.deinit(gpa);
@@ -1435,6 +1437,7 @@ test "remote_sync_pull_collects_job_outputs" {
         agent_spec,
         &seed_steps,
         .{ .root = source_root, .mode = .persistent, .direction = .push },
+        null,
     );
     var seeded = try events.waitJobFinished(io);
     defer seeded.deinit(gpa);
@@ -1450,6 +1453,7 @@ test "remote_sync_pull_collects_job_outputs" {
         agent_spec,
         &pull_steps,
         .{ .root = dest_root, .mode = .persistent, .direction = .pull },
+        null,
     );
     var ran1 = try events.waitJobFinished(io);
     defer ran1.deinit(gpa);
@@ -1483,6 +1487,7 @@ test "remote_sync_pull_collects_job_outputs" {
         agent_spec,
         &pull_steps2,
         .{ .root = dest_root, .mode = .persistent, .direction = .pull },
+        null,
     );
     var ran2 = try events.waitJobFinished(io);
     defer ran2.deinit(gpa);
@@ -1554,6 +1559,7 @@ test "remote_sync_both_pushes_runs_and_pulls" {
         agent_spec,
         &steps,
         .{ .root = root, .mode = .ephemeral, .direction = .both },
+        null,
     );
 
     // The push leg runs first
@@ -1652,6 +1658,7 @@ test "remote_sync_both_skips_pull_on_failure" {
         agent_spec,
         &steps,
         .{ .root = root, .mode = .ephemeral, .direction = .both },
+        null,
     );
 
     // The push leg runs and finishes before the job runs
@@ -1734,6 +1741,7 @@ test "remote_sync_ephemeral_pull_collects_and_deletes_staging" {
         agent_spec,
         &steps,
         .{ .root = dest_root, .mode = .ephemeral, .direction = .pull },
+        null,
     );
     var ran1 = try events.waitJobFinished(io);
     defer ran1.deinit(gpa);
@@ -1772,6 +1780,7 @@ test "remote_sync_ephemeral_pull_collects_and_deletes_staging" {
         agent_spec,
         &steps2,
         .{ .root = dest_root, .mode = .ephemeral, .direction = .pull },
+        null,
     );
     var ran2 = try events.waitJobFinished(io);
     defer ran2.deinit(gpa);
@@ -1837,6 +1846,7 @@ test "remote_sync_pull_start_failure_reports_failed_sync" {
         agent_spec,
         &steps,
         .{ .root = blocked_root, .mode = .persistent, .direction = .pull },
+        null,
     );
 
     // The job result is not held hostage by the failed collection
@@ -2594,4 +2604,118 @@ test "examples" {
 
         _ = try task_manager.loadOrCreateWithPath(task_path, null);
     }
+}
+
+test "remote artifacts publish with and without workspace sync" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+    const cwd = std.Io.Dir.cwd();
+
+    const seed = try env.createTaskFile("seed.txt", "artifact body");
+    defer gpa.free(seed);
+    const sync_root = try std.fs.path.join(gpa, &.{ env.path, "sync-root" });
+    defer gpa.free(sync_root);
+    try cwd.createDirPath(io, sync_root);
+
+    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{ .data_dir = env.data_dir });
+    defer task_manager.deinit();
+    try task_manager.startWithOptions(.{ .listen_port = 0 });
+
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    const agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
+    defer agent.deinit();
+    try agent.connect(task_manager.remote_manager.getAddress().?);
+    const thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
+    defer {
+        agent.stop();
+        thread.join();
+    }
+    try testutil.waitAgentRegistered(io, task_manager.remote_manager);
+
+    const sync_config = try std.fmt.allocPrint(gpa,
+        \\sync:
+        \\  root: "{s}"
+        \\  mode: persistent
+        \\  direction: both
+        \\  exclude:
+        \\    - "reports/**"
+    , .{sync_root});
+    defer gpa.free(sync_config);
+
+    for ([_]struct { id: []const u8, sync_config: []const u8, command: []const u8, success: bool }{
+        .{ .id = "without-sync", .sync_config = "", .command = "false", .success = false },
+        .{ .id = "with-sync", .sync_config = sync_config, .command = "true", .success = true },
+    }) |scenario| {
+        const source = try std.fmt.allocPrint(gpa,
+            \\name: remote artifacts
+            \\id: {s}
+            \\{s}
+            \\jobs:
+            \\  build:
+            \\    run_on: remote:runner1
+            \\    steps:
+            \\      - command: "mkdir reports"
+            \\      - command: "cp {s} reports/out.txt"
+            \\      - command: "cp {s} unrelated.txt"
+            \\      - command: "{s}"
+            \\    artifacts:
+            \\      - name: all-reports
+            \\        path: "reports"
+            \\        when: always
+            \\      - name: success-report
+            \\        path: "reports/*.txt"
+            \\      - name: failure-report
+            \\        path: "reports/out.txt"
+            \\        when: on_failure
+            \\      - name: empty
+            \\        path: "no-matches"
+            \\        when: always
+        , .{ scenario.id, scenario.sync_config, seed, seed, scenario.command });
+        defer gpa.free(source);
+        const filename = try std.fmt.allocPrint(gpa, "{s}.yml", .{scenario.id});
+        defer gpa.free(filename);
+        const task_file = try env.createTaskFile(filename, source);
+        defer gpa.free(task_file);
+        _ = try task_manager.loadOrCreateWithPath(task_file, null);
+        try task_manager.beginTask(scenario.id, .{});
+        try task_manager.waitUntilIdle(idle_timeout);
+        try testutil.waitAgentIdle(io, agent);
+
+        const run_info = task_manager.last_finished.get(scenario.id) orelse return error.NoRun;
+        const expected_status: data.TaskRunStatus = if (scenario.success) .success else .failed;
+        try expect(run_info.status == expected_status);
+        const run_id = try std.fmt.allocPrint(gpa, "{d}", .{run_info.run_id});
+        defer gpa.free(run_id);
+        const job_metas = try task_manager.datastore.getRunJobMetas(gpa, scenario.id, run_info.run_id);
+        try expect(job_metas.len == 1);
+        const records = job_metas[0].artifacts orelse return error.NoArtifacts;
+        const expected_names = [_][]const u8{ "all-reports", if (scenario.success) "success-report" else "failure-report" };
+        try expect(records.len == expected_names.len);
+        const jobs_path = try task_manager.datastore.taskRunJobsPath(gpa, scenario.id, run_id);
+        defer gpa.free(jobs_path);
+        var job_dir = try cwd.openDir(io, jobs_path, .{});
+        defer job_dir.close(io);
+        var build_dir = try job_dir.openDir(io, "build", .{ .iterate = true });
+        defer build_dir.close(io);
+        var entries = build_dir.iterate();
+        while (try entries.next(io)) |entry| {
+            try expect(!std.mem.startsWith(u8, entry.name, "artifacts.pull-"));
+        }
+        for (records, expected_names) |record, name| {
+            try expectEqualStrings(name, record.name);
+            try expect(record.files == 1 and record.bytes == "artifact body".len);
+            const artifact = try std.fs.path.join(gpa, &.{ jobs_path, "build", "artifacts", name, "reports", "out.txt" });
+            defer gpa.free(artifact);
+            const bytes = try cwd.readFileAlloc(io, artifact, gpa, .unlimited);
+            defer gpa.free(bytes);
+            try expectEqualStrings("artifact body", bytes);
+        }
+    }
+
+    var pulled = try cwd.openDir(io, sync_root, .{});
+    defer pulled.close(io);
+    try pulled.access(io, "unrelated.txt", .{});
+    try expectError(error.FileNotFound, pulled.access(io, "reports/out.txt", .{}));
 }

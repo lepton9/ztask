@@ -17,9 +17,13 @@ gpa: std.mem.Allocator,
 directory: fs.Directory,
 /// Glob patterns of workspace-relative paths to skip.
 exclude: []const []const u8,
+/// Glob patterns of workspace-relative paths to include.
+include: ?[]const []const u8 = null,
+/// Borrowed stop flag to indicate when to stop.
+stop: ?*const std.atomic.Value(bool) = null,
 
 /// Tree walker of the current full pass. Created lazily.
-walker: ?std.Io.Dir.Walker = null,
+walker: ?std.Io.Dir.SelectiveWalker = null,
 dir: std.Io.Dir,
 
 /// File currently being read, if any.
@@ -32,6 +36,8 @@ current_path: []u8 = &.{},
 hasher: Hash = .init(.{}),
 /// Manifest entries collected during the pass, in walk order.
 entries: std.ArrayList(protocol.ManifestEntry) = .empty,
+/// Paths advertised by a filtered manifest. Borrows keys from entries.
+advertised: std.StringHashMapUnmanaged(void) = .empty,
 /// Set once `collectManifest` recorded all entries, so the chunk
 /// pass does not record them again.
 manifest_collected: bool = false,
@@ -82,11 +88,19 @@ pub fn init(
 pub fn deinit(self: *Source) void {
     if (self.open) |*f| f.deinit();
     if (self.current_path.len > 0) self.gpa.free(self.current_path);
+    self.advertised.deinit(self.gpa);
     for (self.entries.items) |*entry| self.gpa.free(entry.path);
     self.entries.deinit(self.gpa);
-    if (self.walker) |*w| w.deinit();
+    self.closeWalker();
     self.dir.close(self.io);
     self.directory.deinit();
+}
+
+fn closeWalker(self: *Source) void {
+    var walker = self.walker orelse return;
+    while (walker.stack.items.len > 0) walker.leave(self.io);
+    walker.deinit();
+    self.walker = null;
 }
 
 /// Reset the state.
@@ -103,19 +117,19 @@ fn reset(self: *Source) void {
     // Pre-collected manifest entries survive resets, so the serving
     // pass can start a fresh walk without losing the manifest.
     if (!self.manifest_collected) {
+        self.advertised.clearRetainingCapacity();
         for (self.entries.items) |*entry| self.gpa.free(entry.path);
         self.entries.clearRetainingCapacity();
     }
-    if (self.walker) |*w| {
-        w.deinit();
-        self.walker = null;
-    }
+    self.closeWalker();
     self.finished = false;
     self.single = false;
 }
 
 /// Reset the state and serve only the file at `wire_path` next.
 pub fn openSingle(self: *Source, wire_path: []const u8) !void {
+    if (self.include != null and !self.advertised.contains(wire_path))
+        return error.FileNotAdvertised;
     self.reset();
     std.debug.assert(self.open == null);
     var file = try self.directory.openRead(wire_path);
@@ -138,29 +152,47 @@ fn nextEntry(self: *Source) !?std.Io.Dir.Walker.Entry {
     // Create the walker lazily
     const walker = blk: {
         if (self.walker) |*w| break :blk w;
-        self.walker = try self.dir.walk(self.gpa);
+        self.walker = try self.dir.walkSelectively(self.gpa);
         break :blk &self.walker.?;
     };
     while (true) {
+        if (self.stop) |stop| if (stop.load(.acquire)) return error.Canceled;
         const entry = try walker.next(self.io) orelse {
             self.finished = true;
             return null;
         };
-        if (entry.kind != .file) {
-            // TODO: handle sym_link?
-            continue;
-        }
+        if (entry.kind != .directory and entry.kind != .file) continue;
 
         // Compare against `/` separated globs
-        if (comptime std.fs.path.sep == '/') {
-            if (glob.matchAny(self.exclude, entry.path)) continue;
-            return entry;
+        const wire = if (comptime std.fs.path.sep == '/')
+            entry.path
+        else
+            try paths.toWireRelPath(self.gpa, entry.path);
+        defer if (comptime std.fs.path.sep != '/') self.gpa.free(wire);
+
+        if (entry.kind == .directory) {
+            if (self.shouldEnter(wire)) try walker.enter(self.io, entry);
+            continue;
         }
-        const wire = try paths.toWireRelPath(self.gpa, entry.path);
-        defer self.gpa.free(wire);
-        if (glob.matchAny(self.exclude, wire)) continue;
-        return entry;
+        if (self.matches(wire)) return entry;
     }
+}
+
+fn shouldEnter(self: *const Source, wire_path: []const u8) bool {
+    const include = self.include orelse return true;
+    for (include) |pattern| {
+        if (glob.canMatchBelow(pattern, wire_path)) return true;
+    }
+    return false;
+}
+
+fn matches(self: *const Source, wire_path: []const u8) bool {
+    if (glob.matchAnyExclusion(self.exclude, wire_path)) return false;
+    const include = self.include orelse return true;
+    for (include) |pattern| {
+        if (glob.matchPathOrAncestor(pattern, wire_path)) return true;
+    }
+    return false;
 }
 
 /// Produce the next event. `path` slices are valid until the next call.
@@ -202,10 +234,15 @@ pub fn next(self: *Source, dest: []u8) !?Event {
 
 /// Collect all the manifest entries.
 pub fn collectManifest(self: *Source) !void {
+    if (self.manifest_collected) return;
     self.reset();
+    errdefer self.closeWalker();
     while (true) {
         const entry = try self.nextManifestEntry() orelse break;
-        try self.entries.append(self.gpa, entry);
+        errdefer self.gpa.free(entry.path);
+        try self.entries.ensureUnusedCapacity(self.gpa, 1);
+        if (self.include != null) try self.advertised.put(self.gpa, entry.path, {});
+        self.entries.appendAssumeCapacity(entry);
     }
     self.manifest_collected = true;
 }
@@ -453,4 +490,45 @@ test "source_excludes_and_skips_non_files" {
 
     try expect(collector.entries.items.len == 1);
     try expectEqualStrings("keep", collector.find("keep.txt").?.body.items);
+}
+
+test "filtered manifest lists each matching file once and limits requests" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    var dir = try fs.Directory.init(env.io, env.gpa, env.path);
+    defer dir.deinit();
+    try createTestFile(&dir, "reports/out.txt", "report");
+    try createTestFile(&dir, "input.txt", "input");
+
+    var source = try Source.init(env.io, env.gpa, env.path, &.{});
+    defer source.deinit();
+    source.include = &.{ "reports", "reports/*.txt" };
+    try source.collectManifest();
+    try expect(source.entries.items.len == 1);
+    try expectEqualStrings("reports/out.txt", source.entries.items[0].path);
+    try std.testing.expectError(error.FileNotAdvertised, source.openSingle("input.txt"));
+    try source.openSingle("reports/out.txt");
+}
+
+test "filtered manifest skips unreadable directories outside the include" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    var dir = try fs.Directory.init(env.io, env.gpa, env.path);
+    defer dir.deinit();
+    try createTestFile(&dir, "reports/out.txt", "report");
+
+    var source = try Source.init(env.io, env.gpa, env.path, &.{});
+    defer source.deinit();
+    try source.dir.createDir(env.io, "other", .default_dir);
+    try source.dir.setFilePermissions(env.io, "other", @fromBackingInt(@intCast(0)), .{});
+    defer source.dir.setFilePermissions(env.io, "other", .default_dir, .{}) catch {};
+    if (source.dir.openDir(env.io, "other", .{ .iterate = true })) |unrelated| {
+        unrelated.close(env.io);
+        return error.SkipZigTest;
+    } else |err| try std.testing.expectEqual(error.AccessDenied, err);
+
+    source.include = &.{"reports/out.txt"};
+    try source.collectManifest();
+    try std.testing.expectEqual(1, source.entries.items.len);
+    try expectEqualStrings("reports/out.txt", source.entries.items[0].path);
 }

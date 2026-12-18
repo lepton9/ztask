@@ -2,6 +2,7 @@
 //! delivers transfer frames through a `Link` with backpressure.
 
 const std = @import("std");
+const fs = @import("fs.zig");
 const protocol = @import("../protocol.zig");
 const frames = @import("frame.zig");
 const Link = @import("Link.zig");
@@ -15,6 +16,7 @@ source: Source,
 /// Owned copies of the glob patterns of workspace-relative paths to
 /// skip, applied by the source walk.
 exclude: [][]u8,
+include: ?[][]u8 = null,
 /// Read buffer for one file chunk.
 chunk_buf: [protocol.SYNC_CHUNK_SIZE]u8 = undefined,
 /// Hex encoding of the last file's content digest. Stable until
@@ -81,7 +83,16 @@ pub fn init(
     };
 }
 
+/// Install an owned filter for a manifest-driven pull.
+pub fn setInclude(self: *Sender, include: protocol.ListView([]const u8)) !void {
+    std.debug.assert(self.include == null);
+    const owned = try fs.dupeListViewStr(self.gpa, include);
+    self.include = owned;
+    self.source.include = owned;
+}
+
 pub fn deinit(self: *Sender) void {
+    if (self.include) |include| fs.freeListViewStr(self.gpa, include);
     for (self.exclude) |pattern| self.gpa.free(pattern);
     if (self.exclude.len > 0) self.gpa.free(self.exclude);
     self.source.deinit();

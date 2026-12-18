@@ -23,8 +23,8 @@ pub fn match(glob: []const u8, path: []const u8) bool {
     return match(glob[g_end + 1 ..], path[p_end + 1 ..]);
 }
 
-/// Check whether `path` is matched by any of the exclusion globs.
-pub fn matchAny(globs: []const []const u8, path: []const u8) bool {
+/// Match exclusion globs against the full path, or any segment for slashless globs.
+pub fn matchAnyExclusion(globs: []const []const u8, path: []const u8) bool {
     for (globs) |glob| {
         if (match(glob, path)) return true;
         if (std.mem.indexOfScalar(u8, glob, '/') != null) continue;
@@ -34,6 +34,34 @@ pub fn matchAny(globs: []const []const u8, path: []const u8) bool {
         }
     }
     return false;
+}
+
+/// Check whether a `/`-separated workspace path is selected by an
+/// artifact glob.
+///
+/// The path itself is matched, and so are its ancestor directories.
+pub fn matchPathOrAncestor(pattern: []const u8, path: []const u8) bool {
+    if (match(pattern, path)) return true;
+    var start: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, path, start, '/')) |slash| {
+        if (match(pattern, path[0..slash])) return true;
+        start = slash + 1;
+    }
+    return false;
+}
+
+/// Whether a file under `directory` could be selected by an artifact glob.
+pub fn canMatchBelow(pattern: []const u8, directory: []const u8) bool {
+    if (matchPathOrAncestor(pattern, directory)) return true;
+
+    var pattern_segments = std.mem.splitScalar(u8, pattern, '/');
+    var directory_segments = std.mem.splitScalar(u8, directory, '/');
+    while (directory_segments.next()) |name| {
+        const segment = pattern_segments.next() orelse return false;
+        if (std.mem.eql(u8, segment, "**")) return true;
+        if (!matchSegment(segment, name)) return false;
+    }
+    return pattern_segments.next() != null;
 }
 
 /// Match a single path segment (no `/`) against a pattern containing only
@@ -130,12 +158,23 @@ test "multi_star_backtrack" {
     try expect(!match("a*", "ba"));
 }
 
-test "match_any_segment" {
+test "slashless exclusions match any path segment" {
     const globs = &.{ "node_modules", ".zig-cache" };
-    try expect(matchAny(globs, "node_modules"));
-    try expect(matchAny(globs, "sub/.zig-cache"));
-    try expect(matchAny(globs, "sub/.zig-cache/f.txt"));
-    try expect(!matchAny(globs, "sub/node_modules.txt"));
-    try expect(matchAny(&.{"src/**/*.zig"}, "src/gen/a.zig"));
-    try expect(!matchAny(&.{}, "anything"));
+    try expect(matchAnyExclusion(globs, "node_modules"));
+    try expect(matchAnyExclusion(globs, "sub/.zig-cache"));
+    try expect(matchAnyExclusion(globs, "sub/.zig-cache/f.txt"));
+    try expect(!matchAnyExclusion(globs, "sub/node_modules.txt"));
+    try expect(matchAnyExclusion(&.{"src/**/*.zig"}, "src/gen/a.zig"));
+    try expect(!matchAnyExclusion(&.{}, "anything"));
+}
+
+test "artifact glob prunes only directories that cannot match" {
+    try expect(canMatchBelow("reports/out.txt", "reports"));
+    try expect(!canMatchBelow("reports/out.txt", "other"));
+    try expect(!canMatchBelow("reports/out.txt", "reports/other"));
+    try expect(canMatchBelow("report?/out.txt", "reports"));
+    try expect(canMatchBelow("reports/**/out.txt", "reports/2026/dec"));
+    try expect(!canMatchBelow("reports/**/out.txt", "other/2026/dec"));
+    try expect(canMatchBelow("**/out.txt", "other/2026/dec"));
+    try expect(canMatchBelow("reports", "reports/2026/dec"));
 }

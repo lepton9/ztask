@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const data = @import("../data.zig");
 const task_zig = @import("../types/task.zig");
 const dag = @import("dag.zig");
@@ -36,11 +37,13 @@ const Result = localrunner.Result;
 const LogEvent = localrunner.LogEvent;
 const LogQueue = localrunner.LogQueue;
 
-/// A queued artifact collection of a finished local job.
+/// Work to store the artifacts of a finished job.
 const CollectionRequest = struct {
     node: *JobNode,
-    /// Job workspace path.
-    workspace: []u8,
+    source: union(enum) {
+        local: []u8,
+        downloaded: remote.ArtifactWorkspace,
+    },
     /// Artifact store directory of the job in the current run.
     store: []u8,
     /// Declared artifacts.
@@ -51,8 +54,59 @@ const CollectionRequest = struct {
 /// The outcome of one artifact collection.
 const CollectionDone = struct {
     node: *JobNode,
-    records: ?[]data.ArtifactRecord,
+    records: ?[]data.ArtifactRecord = null,
+    publication: ?struct {
+        stage: []u8,
+        store: []u8,
+    } = null,
+
+    fn deinit(self: CollectionDone, io: std.Io, gpa: std.mem.Allocator) void {
+        if (self.records) |records| data.ArtifactRecord.freeSlice(gpa, records);
+        if (self.publication) |publication| {
+            std.Io.Dir.cwd().deleteTree(io, publication.stage) catch {};
+            gpa.free(publication.stage);
+            gpa.free(publication.store);
+        }
+    }
 };
+
+/// Move the artifact from the staging directory to the store.
+fn publishArtifactStore(
+    io: std.Io,
+    dir: std.Io.Dir,
+    stage: []const u8,
+    store: []const u8,
+) !void {
+    if (comptime builtin.os.tag != .linux) {
+        return dir.renamePreserve(stage, dir, store, io);
+    }
+
+    try dir.createDir(io, store, .default_dir);
+    errdefer {
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        dir.deleteDir(io, store) catch {};
+    }
+    try dir.rename(stage, dir, store, io);
+}
+
+test "artifact publication preserves an existing store and releases a failed reservation" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try std.testing.expectError(error.FileNotFound, publishArtifactStore(io, tmp.dir, "stage", "store"));
+    try tmp.dir.createDir(io, "store", .default_dir);
+    try tmp.dir.createDir(io, "stage", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "stage/out.txt", .data = "report" });
+
+    try std.testing.expectError(error.PathAlreadyExists, publishArtifactStore(io, tmp.dir, "stage", "store"));
+    try tmp.dir.deleteDir(io, "store");
+    try publishArtifactStore(io, tmp.dir, "stage", "store");
+    try tmp.dir.access(io, "store/out.txt", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stage", .{}));
+}
 
 /// Scheduler -> TaskManager event sink.
 pub const EventSink = struct {
@@ -131,6 +185,8 @@ pub const Scheduler = struct {
     /// Remote jobs dispatched in the current run, keyed by the
     /// unique dispatch id.
     remote_jobs: std.AutoHashMapUnmanaged(u64, *JobNode) = .{},
+    /// Pulls awaiting a terminal event, including after the job result.
+    remote_collections: std.AutoHashMapUnmanaged(u64, *JobNode) = .{},
     /// Queue for completed jobs
     result_queue: std.Io.Queue(Result),
     /// Buffer for the `result_queue`.
@@ -234,6 +290,8 @@ pub const Scheduler = struct {
 
         try scheduler.active_runners.ensureTotalCapacity(gpa, @intCast(node_n));
         try scheduler.job_metas.ensureTotalCapacity(gpa, @intCast(node_n));
+        try scheduler.remote_jobs.ensureTotalCapacity(gpa, @intCast(node_n));
+        try scheduler.remote_collections.ensureTotalCapacity(gpa, @intCast(node_n));
         for (scheduler.nodes) |*node| {
             node.id = @intFromPtr(node); // Set temporary ID for job node
             scheduler.job_metas.putAssumeCapacity(node.id, .{
@@ -250,7 +308,7 @@ pub const Scheduler = struct {
         self.collection_group.cancel(self.io);
         while (self.collection_done.pop()) |done| {
             self.pending_collections -= 1;
-            if (done.records) |records| data.ArtifactRecord.freeSlice(self.gpa, records);
+            done.deinit(self.io, self.gpa);
         }
         self.collection_done.deinit(self.gpa);
 
@@ -260,6 +318,7 @@ pub const Scheduler = struct {
         self.queue.deinit(self.gpa);
         self.active_runners.deinit(self.gpa);
         self.remote_jobs.deinit(self.gpa);
+        self.remote_collections.deinit(self.gpa);
 
         self.result_queue.close(self.io);
         while (true) {
@@ -353,11 +412,12 @@ pub const Scheduler = struct {
         self.status = .running;
 
         self.cancelAllRemoteJobs();
+        self.cancelRemoteCollections();
 
         // Clear stale artifact collections
         while (self.collection_done.pop()) |done| {
             self.pending_collections -= 1;
-            if (done.records) |records| data.ArtifactRecord.freeSlice(self.gpa, records);
+            done.deinit(self.io, self.gpa);
         }
 
         // Reset job nodes
@@ -443,12 +503,25 @@ pub const Scheduler = struct {
             return;
         };
 
+        const store = if (node.ptr.artifacts.len == 0)
+            null
+        else
+            self.run_logger.jobArtifactsPath(self.gpa, node.ptr.name) catch |err| blk: {
+                log.warn("Failed to prepare artifact directory of job '{s}': {s}", .{
+                    node.ptr.name,
+                    @errorName(err),
+                });
+                break :blk null;
+            };
+        defer if (store) |path| self.gpa.free(path);
+
         const dispatch_id = self.remote_manager.pushDispatch(
             self.task_meta.task_id,
             node.ptr.name,
             node.ptr.run_on.remote,
             node.ptr.steps,
             sync_spec,
+            if (store) |path| .{ .specs = node.ptr.artifacts, .store = path } else null,
         ) catch |err| {
             log.warn(
                 "Failed to queue remote dispatch of job '{s}': {s}",
@@ -464,19 +537,11 @@ pub const Scheduler = struct {
             });
             return;
         };
-        self.remote_jobs.put(self.gpa, dispatch_id, node) catch |err| {
-            log.warn(
-                "Failed to track remote dispatch of job '{s}': {s}",
-                .{ node.ptr.name, @errorName(err) },
-            );
-            self.remote_manager.cancelJob(dispatch_id) catch {};
-            self.onJobCompleted(node, .{
-                .success = false,
-                .runner = .remote,
-                .err = localrunner.ResultError.RunnerNotConnected,
-            });
-            return;
-        };
+        self.remote_jobs.putAssumeCapacity(dispatch_id, node);
+        if (store != null) {
+            self.remote_collections.putAssumeCapacity(dispatch_id, node);
+            self.pending_collections += 1;
+        }
     }
 
     /// Request a runner from the pool
@@ -508,6 +573,7 @@ pub const Scheduler = struct {
         } });
 
         self.cancelAllRemoteJobs();
+        self.cancelRemoteCollections();
         self.cancelCollections();
 
         // Force stop running local runners
@@ -571,6 +637,8 @@ pub const Scheduler = struct {
             const dispatch_id = entry.key_ptr.*;
             self.remote_manager.cancelJob(dispatch_id) catch {};
             _ = self.remote_jobs.remove(dispatch_id);
+            if (self.remote_collections.remove(dispatch_id)) self.pending_collections -= 1;
+            break;
         }
     }
 
@@ -581,6 +649,48 @@ pub const Scheduler = struct {
             self.remote_manager.cancelJob(entry.key_ptr.*) catch {};
         }
         self.remote_jobs.clearRetainingCapacity();
+    }
+
+    /// Cancel all the pending remote artifact collections.
+    fn cancelRemoteCollections(self: *Scheduler) void {
+        var it = self.remote_collections.keyIterator();
+        while (it.next()) |dispatch_id| {
+            self.remote_manager.cancelJob(dispatch_id.*) catch {};
+        }
+        self.pending_collections -= self.remote_collections.count();
+        self.remote_collections.clearRetainingCapacity();
+    }
+
+    /// Take ownership of a download only if it still belongs to this run.
+    pub fn onRemoteArtifacts(
+        self: *Scheduler,
+        dispatch_id: u64,
+        success: bool,
+        downloaded: ?remote.ArtifactWorkspace,
+    ) void {
+        var workspace: ?remote.ArtifactWorkspace = downloaded;
+        defer if (workspace) |*owned| owned.deinit();
+        const entry = self.remote_collections.fetchRemove(dispatch_id) orelse return;
+        self.pending_collections -= 1;
+        if (self.status != .running or workspace == null) return;
+
+        const node = entry.value;
+        const store = self.run_logger.jobArtifactsPath(self.gpa, node.ptr.name) catch |err| {
+            log.warn("Failed to resolve artifact directory of job '{s}': {s}", .{
+                node.ptr.name,
+                @errorName(err),
+            });
+            return;
+        };
+        const source = workspace.?;
+        workspace = null;
+        self.queueCollection(.{
+            .node = node,
+            .source = .{ .downloaded = source },
+            .store = store,
+            .specs = node.ptr.artifacts,
+            .success = success,
+        });
     }
 
     /// Mark the job as skipped and log the metadata
@@ -646,12 +756,26 @@ pub const Scheduler = struct {
                 started.untilNow(self.io, .awake).toNanoseconds() >= DRAIN_BUDGET_NS)
                 return !self.collection_done.empty();
 
-            const done = self.collection_done.pop() orelse {
+            var done = self.collection_done.pop() orelse {
                 if (self.status == .running) self.tryCompleteTask();
                 return false;
             };
             self.pending_collections -= 1;
+            defer done.deinit(self.io, self.gpa);
+            if (done.publication) |publication| publishArtifactStore(
+                self.io,
+                .cwd(),
+                publication.stage,
+                publication.store,
+            ) catch |err| {
+                log.warn("Failed to publish artifacts of job '{s}': {s}", .{
+                    done.node.ptr.name,
+                    @errorName(err),
+                });
+                continue;
+            };
             self.attachJobArtifacts(done.node, done.records);
+            done.records = null;
         }
     }
 
@@ -714,6 +838,10 @@ pub const Scheduler = struct {
                 if (entry.value_ptr.* != node) continue;
                 const dispatch_id = entry.key_ptr.*;
                 _ = self.remote_jobs.remove(dispatch_id);
+                if (result.err != null and self.remote_collections.remove(dispatch_id)) {
+                    self.pending_collections -= 1;
+                }
+                break;
             }
         }
 
@@ -762,10 +890,7 @@ pub const Scheduler = struct {
         if (node.ptr.artifacts.len == 0) return;
         if (self.status != .running) return;
 
-        if (node.ptr.run_on == .remote) {
-            // TODO: remote collection
-            return;
-        }
+        if (node.ptr.run_on == .remote) return;
 
         const workspace = task_zig.normalizePath(
             self.io,
@@ -792,46 +917,95 @@ pub const Scheduler = struct {
             return;
         };
 
-        self.pending_collections += 1;
-        const request: CollectionRequest = .{
+        self.queueCollection(.{
             .node = node,
-            .workspace = workspace,
+            .source = .{ .local = workspace },
             .store = store,
             .specs = node.ptr.artifacts,
             .success = success,
-        };
+        });
+    }
+
+    /// Run artifact collection concurrently. Runs on the caller thread if
+    /// concurrency is unavailable.
+    fn queueCollection(self: *Scheduler, request: CollectionRequest) void {
+        self.pending_collections += 1;
         self.collection_group.concurrent(self.io, runCollection, .{
             self, request,
         }) catch runCollection(self, request) catch {};
     }
 
     /// Body of one artifact collection task of `collection_group`.
-    fn runCollection(
+    fn runCollection(self: *Scheduler, request: CollectionRequest) std.Io.Cancelable!void {
+        var source = request.source;
+        var done: CollectionDone = .{ .node = request.node };
+        defer {
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            switch (source) {
+                .local => |path| self.gpa.free(path),
+                .downloaded => |*workspace| workspace.deinit(),
+            }
+            if (done.publication == null) self.gpa.free(request.store);
+            self.collection_done.appendAssumeCapacity(done);
+        }
+
+        switch (source) {
+            .local => |path| {
+                done.records = artifacts.collect(
+                    self.io,
+                    self.gpa,
+                    path,
+                    request.store,
+                    request.specs,
+                    request.success,
+                ) catch |err| blk: {
+                    logCollectionFailure(request.node, err);
+                    break :blk null;
+                };
+            },
+            .downloaded => |workspace| {
+                self.stageCollection(request, workspace.root(), &done) catch |err|
+                    logCollectionFailure(request.node, err);
+            },
+        }
+    }
+
+    /// Collect an artifact from a scratch workspace to the artifact store.
+    fn stageCollection(
         self: *Scheduler,
         request: CollectionRequest,
-    ) std.Io.Cancelable!void {
-        defer {
-            self.gpa.free(request.workspace);
-            self.gpa.free(request.store);
-        }
-        const records = artifacts.collect(
+        scratch: []const u8,
+        done: *CollectionDone,
+    ) !void {
+        const stage = try std.fmt.allocPrint(self.gpa, "{s}.stage", .{scratch});
+        var handed_off = false;
+        defer if (!handed_off) self.gpa.free(stage);
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDir(self.io, stage, .default_dir);
+        defer if (!handed_off) {
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            cwd.deleteTree(self.io, stage) catch {};
+        };
+
+        done.records = try artifacts.collectDownloaded(
             self.io,
             self.gpa,
-            request.workspace,
-            request.store,
+            scratch,
+            stage,
             request.specs,
             request.success,
-        ) catch |err| blk: {
-            if (err != error.Canceled) log.warn(
-                "Failed to collect artifacts of job '{s}': {s}",
-                .{ request.node.ptr.name, @errorName(err) },
-            );
-            break :blk null;
-        };
-        self.collection_done.appendAssumeCapacity(.{
-            .node = request.node,
-            .records = records,
-        });
+        ) orelse return;
+        done.publication = .{ .stage = stage, .store = request.store };
+        handed_off = true;
+    }
+
+    fn logCollectionFailure(node: *const JobNode, err: anyerror) void {
+        if (err != error.Canceled) log.warn(
+            "Failed to collect artifacts of job '{s}': {s}",
+            .{ node.ptr.name, @errorName(err) },
+        );
     }
 
     /// Cancel the artifact collections of the current run.
@@ -839,7 +1013,7 @@ pub const Scheduler = struct {
         self.collection_group.cancel(self.io);
         while (self.collection_done.pop()) |done| {
             self.pending_collections -= 1;
-            if (done.records) |records| data.ArtifactRecord.freeSlice(self.gpa, records);
+            done.deinit(self.io, self.gpa);
         }
     }
 
@@ -853,7 +1027,11 @@ pub const Scheduler = struct {
         var job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
         if (job_meta.artifacts) |old| data.ArtifactRecord.freeSlice(self.gpa, old);
         job_meta.artifacts = records;
-        if (records != null) self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
+        if (records != null) self.run_logger.logJobMetadata(self.gpa, job_meta) catch |err|
+            log.warn("Failed to save artifact metadata for job '{s}': {s}", .{
+                node.ptr.name,
+                @errorName(err),
+            });
     }
 
     /// Emit an event to the sink if it is set.

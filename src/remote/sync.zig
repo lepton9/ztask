@@ -16,11 +16,20 @@ pub const Transfer = @import("sync/Transfer.zig");
 pub const DirectLink = @import("sync/DirectLink.zig");
 pub const WireLink = @import("sync/WireLink.zig");
 
+pub const CapabilityError = error{
+    UnsupportedMode,
+    UnsupportedDirection,
+    UnsupportedFilter,
+};
+
 /// The capabilities currently supported.
-pub fn validate(msg: protocol.SyncBeginMsg) error{ UnsupportedMode, UnsupportedDirection }!void {
+pub fn validate(msg: protocol.SyncBeginMsg) CapabilityError!void {
     switch (msg.direction) {
-        .push => if (msg.mode == .none) return error.UnsupportedMode,
-        .pull => if (msg.mode == .none) return error.UnsupportedMode,
+        .push => {
+            if (msg.include != null) return error.UnsupportedFilter;
+            if (msg.mode == .none) return error.UnsupportedMode;
+        },
+        .pull => if (msg.mode == .none and msg.include == null) return error.UnsupportedMode,
         .both => return error.UnsupportedDirection,
     }
 }
@@ -29,19 +38,6 @@ pub fn validate(msg: protocol.SyncBeginMsg) error{ UnsupportedMode, UnsupportedD
 pub fn openDestination(io: std.Io, gpa: std.mem.Allocator, root: []const u8) !fs.Workspace {
     try std.Io.Dir.cwd().createDirPath(io, root);
     return fs.Workspace.init(io, gpa, root, .persistent);
-}
-
-/// The root a pull transfer serves.
-pub fn pullSource(
-    gpa: std.mem.Allocator,
-    store: *const workspace.Store,
-    mode: protocol.WorkspaceMode,
-    task_id: []const u8,
-    job_name: []const u8,
-    job_id: u64,
-) ![]u8 {
-    const lifetime = workspace.Lifetime.fromWorkspaceMode(mode);
-    return store.workspaceDir(gpa, lifetime, task_id, job_name, job_id);
 }
 
 /// Create a workspace for `mode`: a persistent root or an ephemeral

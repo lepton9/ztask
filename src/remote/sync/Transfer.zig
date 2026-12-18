@@ -273,10 +273,15 @@ fn serveRequests(self: *Transfer, sender_role: *Sender) RunOutcome {
         .message = "transfer without a request inbox",
         .err = error.Closed,
     } };
-    const page = sender_role.beginServing() catch |err| return .{ .failed = .{
-        .message = "failed to read the workspace source",
-        .err = err,
-    } };
+    sender_role.source.stop = &self.producer.stop;
+    const page = sender_role.beginServing() catch |err| {
+        if (err == error.Canceled and self.producer.stop.load(.acquire))
+            return .stopped;
+        return .{ .failed = .{
+            .message = "failed to read the workspace source",
+            .err = err,
+        } };
+    };
     self.link.send(self.link.ptr, .{ .page = page }) catch |err| {
         return .{ .failed = .{
             .message = "failed to queue the workspace manifest",
@@ -393,7 +398,7 @@ pub fn pushRequest(
     self.requests_total += 1;
 }
 
-/// Drive a persistent receiving role: request the files the manifest
+/// Drive a request-driven receiving role: request the files the manifest
 /// pages marked as wanted, and settle the completed transfer.
 ///
 /// The host loop drives the receiving role of a peer-driven transfer
@@ -401,7 +406,7 @@ pub fn pushRequest(
 pub fn pumpReceive(self: *Transfer) void {
     const gpa = self.gpa;
     const recv = self.receiver() orelse return;
-    if (!recv.persistent) return;
+    if (!recv.persistent and !recv.request_all_manifest_files) return;
     if (recv.failed) return self.settle();
 
     // Request the content of the wanted paths

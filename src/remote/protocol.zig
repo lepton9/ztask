@@ -7,7 +7,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
 /// The protocol version.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 /// Maximum serialized size of one message frame, excluding the 4-byte
 /// length header.
@@ -373,6 +373,8 @@ pub const SyncBeginMsg = struct {
     direction: SyncDirection,
     /// Exclude globs.
     exclude: ListView([]const u8),
+    /// If present, filter a pull to paths matching these globs or their ancestors.
+    include: ?ListView([]const u8) = null,
 };
 
 /// One file entry of the workspace manifest.
@@ -1068,13 +1070,15 @@ test "error_message" {
 test "sync_begin" {
     const gpa = std.testing.allocator;
     const exclude: []const []const u8 = &.{ ".zig-cache", "node_modules" };
+    const include: []const []const u8 = &.{ "out/**", "build.log" };
     const msg: SyncBeginMsg = .{
         .job_id = 42,
         .task_id = "task-id",
         .job_name = "build",
         .mode = .ephemeral,
-        .direction = .push,
+        .direction = .pull,
         .exclude = .fromSlice(exclude),
+        .include = .fromSlice(include),
     };
     const serialized = try serialize(gpa, .{ .sync_begin = msg });
     defer gpa.free(serialized);
@@ -1089,6 +1093,12 @@ test "sync_begin" {
         []const u8,
         .fromSlice(exclude),
         parsed.exclude,
+        std.testing.expectEqualStrings,
+    );
+    try expectEqualListView(
+        []const u8,
+        .fromSlice(include),
+        parsed.include.?,
         std.testing.expectEqualStrings,
     );
 }

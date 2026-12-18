@@ -25,6 +25,8 @@ pub const Params = struct {
     exclude: protocol.ListView([]const u8) = .{},
     /// Whether commit deletes files the manifest does not declare.
     deletes: bool = true,
+    /// Request every declared file into a fresh destination.
+    request_all_manifest_files: bool = false,
 };
 
 io: std.Io,
@@ -38,6 +40,8 @@ workspace: fs.Workspace,
 
 /// Whether the transfer reuses a persistent workspace.
 persistent: bool,
+/// Request every declared file into a fresh destination.
+request_all_manifest_files: bool,
 /// Whether commit deletes files the manifest does not declare.
 deletes: bool,
 /// Owned copies of the exclude globs, applied by the delete pass.
@@ -118,6 +122,7 @@ pub fn init(
         .task_id = task_id,
         .job_name = job_name,
         .persistent = ws.lifetime == .persistent,
+        .request_all_manifest_files = params.request_all_manifest_files,
         .deletes = params.deletes,
         .exclude = exclude,
         .workspace = ws,
@@ -300,8 +305,13 @@ pub fn receiveManifest(self: *Receiver, page: frames.Page) void {
         gop.value_ptr.stat.size = entry.size;
         gop.value_ptr.stat.mtime_ms = entry.mtime_ms;
         gop.value_ptr.stat.permissions = entry.permissions;
-        if (self.persistent) {
-            if (self.wantsContent(entry.path, entry.size, entry.mtime_ms, entry.permissions)) {
+        if (self.persistent or self.request_all_manifest_files) {
+            if (self.request_all_manifest_files or self.wantsContent(
+                entry.path,
+                entry.size,
+                entry.mtime_ms,
+                entry.permissions,
+            )) {
                 const copy = self.gpa.dupe(u8, entry.path) catch {
                     return self.markFailed("out of memory", .{});
                 };
@@ -434,7 +444,7 @@ fn deleteUndeclared(self: *Receiver) void {
         if (entry.kind != .file) continue;
         const wire = paths.toWireRelPath(self.gpa, entry.path) catch continue;
         defer self.gpa.free(wire);
-        if (glob.matchAny(self.exclude, wire)) continue;
+        if (glob.matchAnyExclusion(self.exclude, wire)) continue;
         if (self.tracked.contains(wire)) continue;
         dir.deleteFile(self.io, entry.path) catch |err| {
             log.warn(
@@ -448,6 +458,10 @@ fn deleteUndeclared(self: *Receiver) void {
 }
 
 fn openFile(self: *Receiver, path: []const u8) !void {
+    if (self.request_all_manifest_files) {
+        const tracked = self.tracked.get(path) orelse return error.FileNotRequested;
+        if (!tracked.requested or tracked.received) return error.FileNotRequested;
+    }
     const directory = &self.workspace.directory;
     if (self.workspace.lifetime == .persistent) {
         try directory.reconcileWritePath(path);
