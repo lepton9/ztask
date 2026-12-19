@@ -1859,15 +1859,23 @@ test "remote_sync_pull_start_failure_reports_failed_sync" {
     try expect(failed.sync_progress.direction == .pull);
     try expect(failed.sync_progress.mode == .persistent);
 
-    // The failed pull emits no second job result
+    // The failed pull settles the dispatch without emitting a second job result.
+    var settled = false;
     var quiet: usize = 0;
     while (quiet < 30) : (quiet += 1) {
         while (events.queue.pop()) |event| {
             defer event.deinit(gpa);
             try expect(event != .job_finished);
+            if (event == .post_job_finished) {
+                try expect(!settled);
+                try expect(event.post_job_finished.dispatch_id == ran.job_finished.dispatch_id);
+                try expect(event.post_job_finished.workspace == null);
+                settled = true;
+            }
         }
         try std.Io.sleep(io, .fromNanoseconds(10 * std.time.ns_per_ms), .awake);
     }
+    try expect(settled);
     try expect(remote.syncs.count() == 0);
     try expect(remote.dispatched_jobs.count() == 0);
 
@@ -2576,34 +2584,190 @@ test "remote_agent_disconnect_stress" {
     }
 }
 
-test "examples" {
+test "remote workspace sync phases keep dependent jobs waiting for the pull" {
     var env: TestEnv = try .init();
     defer env.deinit();
     const io = env.io;
     const gpa = env.gpa;
-    const cwd = std.Io.Dir.cwd();
+    try env.dir.createDirPath(io, "work");
 
-    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
-        .data_dir = env.data_dir,
-    });
-    defer task_manager.deinit();
+    const tm = try TaskManager.initWithOptions(io, gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    try tm.startWithOptions(.{ .listen_port = 0 });
 
-    const examples_dir = "examples";
-    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
-    defer dir.close(io);
+    const conn = try testutil.AgentConn.connect(io, gpa, tm.remote_manager.getAddress().?);
+    defer conn.deinit();
+    conn.read_timeout = idle_timeout;
+    try conn.send(.{ .register = .{ .version = protocol.VERSION, .hostname = "runner1" } });
+    try testutil.waitAgentRegistered(io, tm.remote_manager);
 
-    var it = dir.iterate();
+    const source = try std.fmt.allocPrint(gpa,
+        \\name: sync phases
+        \\id: sync-phases
+        \\cwd: "{s}"
+        \\jobs:
+        \\  build:
+        \\    run_on: remote:runner1
+        \\    sync:
+        \\      root: work
+        \\      direction: both
+        \\    steps: []
+        \\  consume:
+        \\    deps: [build]
+        \\    steps:
+        \\      - command: "test -f work/output.txt"
+    , .{env.path});
+    defer gpa.free(source);
+    const task_file = try env.createTaskFile("sync-phases.yml", source);
+    defer gpa.free(task_file);
+    const task_id = "sync-phases";
+    _ = try tm.loadOrCreateWithPath(task_file, null);
+    try tm.beginTask(task_id, .{});
 
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const task_path = try std.fs.path.join(gpa, &.{
-            examples_dir,
-            entry.name,
-        });
-        defer gpa.free(task_path);
+    const push = try conn.readMsg(.sync_begin);
+    defer push.deinit();
+    const dispatch_id = push.msg.sync_begin.job_id;
+    try expect(push.msg.sync_begin.direction == .push);
+    const manifest = try conn.readMsg(.manifest);
+    defer manifest.deinit();
+    try expect(manifest.msg.manifest.total_entries == 0);
 
-        _ = try task_manager.loadOrCreateWithPath(task_path, null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const check = struct {
+        fn phase(
+            manager_: *TaskManager,
+            state_arena: *std.heap.ArenaAllocator,
+            id: []const u8,
+            expected: data.JobRunStatus,
+        ) !void {
+            for (0..200) |_| {
+                _ = state_arena.reset(.retain_capacity);
+                const detail = try manager_.buildTaskState(state_arena.allocator(), id, .{});
+                const jobs = (detail.active_run orelse return error.NoActiveRun).jobs;
+                try expect(jobs[1].status == .pending);
+                if (jobs[0].status == expected) {
+                    if (expected == .finalizing) try expect(jobs[0].post_job_activity == .workspace_pull);
+                    return;
+                }
+                try std.Io.sleep(manager_.io, .fromMilliseconds(10), .awake);
+            }
+            return error.ExpectedJobPhase;
+        }
+    };
+    try check.phase(tm, &arena, task_id, .syncing);
+    try conn.send(.{ .sync_ack = .{ .job_id = dispatch_id, .ok = true } });
+    const run_job = try conn.readMsg(.run_job);
+    defer run_job.deinit();
+    try expect(run_job.msg.run_job.job_id == dispatch_id);
+    try conn.send(.{ .job_start = .{ .job_id = dispatch_id, .timestamp = 1 } });
+    try check.phase(tm, &arena, task_id, .running);
+    try conn.send(.{ .job_finish = .{ .job_id = dispatch_id, .timestamp = 2, .success = true } });
+    const pull = try conn.readMsg(.sync_begin);
+    defer pull.deinit();
+    try expect(pull.msg.sync_begin.direction == .pull);
+    try check.phase(tm, &arena, task_id, .finalizing);
+    try expect((try tm.getStatus()).active_tasks == 1);
+    {
+        const detail = try tm.buildTaskState(arena.allocator(), task_id, .{});
+        const run_id = try std.fmt.allocPrint(gpa, "{d}", .{detail.active_run.?.state.run.run_id});
+        defer gpa.free(run_id);
+        const jobs_path = try tm.datastore.taskRunJobsPath(gpa, task_id, run_id);
+        defer gpa.free(jobs_path);
+        var jobs_dir = try std.Io.Dir.cwd().openDir(io, jobs_path, .{});
+        defer jobs_dir.close(io);
+        const json = try jobs_dir.readFileAlloc(io, "build/meta.json", gpa, .unlimited);
+        defer gpa.free(json);
+        try expect(std.mem.indexOf(u8, json, "\"status\": \"finalizing\"") != null);
+        try expect(std.mem.indexOf(u8, json, "\"post_job_activity\"") == null);
     }
+
+    try conn.sendManifest(dispatch_id, 1, &.{.{ .path = "output.txt", .size = 4, .mtime_ms = 1 }});
+    try conn.expectFileReq(dispatch_id, "output.txt");
+    try conn.sendFile(dispatch_id, "output.txt", "done");
+    const close = try conn.readMsg(.sync_end);
+    defer close.deinit();
+    try expect(close.msg.sync_end.job_id == dispatch_id);
+    try check.phase(tm, &arena, task_id, .finalizing);
+    try conn.send(.{ .sync_ack = .{ .job_id = dispatch_id, .ok = true } });
+
+    try tm.waitUntilIdle(idle_timeout);
+    try expect(tm.last_finished.get(task_id).?.status == .success);
+}
+
+test "retrigger refreshes a finalizing task list entry" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+    try env.dir.createDirPath(io, "work");
+
+    const tm = try TaskManager.initWithOptions(io, gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    try tm.startWithOptions(.{ .listen_port = 0 });
+
+    const conn = try testutil.AgentConn.connect(io, gpa, tm.remote_manager.getAddress().?);
+    defer conn.deinit();
+    conn.read_timeout = idle_timeout;
+    try conn.send(.{ .register = .{ .version = protocol.VERSION, .hostname = "runner1" } });
+    try testutil.waitAgentRegistered(io, tm.remote_manager);
+
+    const source = try std.fmt.allocPrint(gpa,
+        \\name: retrigger
+        \\id: retrigger
+        \\cwd: "{s}"
+        \\on:
+        \\  interval: "01:00:00"
+        \\jobs:
+        \\  build:
+        \\    run_on: remote:runner1
+        \\    sync:
+        \\      root: work
+        \\      direction: pull
+        \\    steps: []
+    , .{env.path});
+    defer gpa.free(source);
+    const task_file = try env.createTaskFile("retrigger.yml", source);
+    defer gpa.free(task_file);
+    const task_id = "retrigger";
+    _ = try tm.loadOrCreateWithPath(task_file, null);
+    try tm.beginTask(task_id, .{ .retrigger = true });
+    defer tm.stopTask(task_id) catch {};
+
+    var registrations = tm.time_registrations.keyIterator();
+    const registration = registrations.next().?.*;
+    const sink = tm.watcher.event_sink.?;
+    const event: @import("watcher/watcher.zig").WatchEvent = .{
+        .timeEvent = .{ .registration_id = registration },
+    };
+    sink.emit(sink.ptr, event);
+
+    const first = try conn.readMsg(.run_job);
+    defer first.deinit();
+    const dispatch_id = first.msg.run_job.job_id;
+    try conn.send(.{ .job_finish = .{ .job_id = dispatch_id, .timestamp = 1, .success = true } });
+    const pull = try conn.readMsg(.sync_begin);
+    defer pull.deinit();
+    try expect(pull.msg.sync_begin.direction == .pull);
+
+    // Leave the pull open and consume the task-list invalidation for finalizing.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for (0..200) |_| {
+        _ = arena.reset(.retain_capacity);
+        const tasks = try tm.buildTaskList(arena.allocator());
+        if (findTask(tasks, task_id).?.status == .finalizing) break;
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    } else return error.ExpectedFinalizingTask;
+    try expect(!tm.tasksModified());
+
+    sink.emit(sink.ptr, event);
+    const replacement = try conn.readMsg(.run_job);
+    defer replacement.deinit();
+    try expect(replacement.msg.run_job.job_id != dispatch_id);
+    try expect(tm.tasksModified());
+    const tasks = try tm.buildTaskList(arena.allocator());
+    try expect(findTask(tasks, task_id).?.status == .running);
 }
 
 test "remote artifacts publish with and without workspace sync" {
@@ -2718,4 +2882,34 @@ test "remote artifacts publish with and without workspace sync" {
     defer pulled.close(io);
     try pulled.access(io, "unrelated.txt", .{});
     try expectError(error.FileNotFound, pulled.access(io, "reports/out.txt", .{}));
+}
+
+test "examples" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+    const cwd = std.Io.Dir.cwd();
+
+    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
+        .data_dir = env.data_dir,
+    });
+    defer task_manager.deinit();
+
+    const examples_dir = "examples";
+    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var it = dir.iterate();
+
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        const task_path = try std.fs.path.join(gpa, &.{
+            examples_dir,
+            entry.name,
+        });
+        defer gpa.free(task_path);
+
+        _ = try task_manager.loadOrCreateWithPath(task_path, null);
+    }
 }

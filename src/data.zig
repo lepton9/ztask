@@ -15,8 +15,36 @@ const TMP_TASK_BASE_NAME: []const u8 = ".ztask-tmp";
 const EDIT_TASK_BASE_NAME: []const u8 = ".ztask-edit";
 const DATA_DIR_ENV_VAR: []const u8 = "ZTASK_DATA_DIR";
 
-pub const TaskRunStatus = enum { running, success, failed, interrupted };
-pub const JobRunStatus = enum { pending, running, success, failed, interrupted };
+pub const TaskRunStatus = enum {
+    running,
+    success,
+    failed,
+    interrupted,
+};
+
+pub const JobRunStatus = enum {
+    pending,
+    syncing,
+    running,
+    finalizing,
+    success,
+    failed,
+    interrupted,
+};
+
+pub const PostJobActivity = enum {
+    workspace_pull,
+    artifact_pull,
+    artifact_publish,
+
+    pub fn label(self: PostJobActivity) []const u8 {
+        return switch (self) {
+            .workspace_pull => "Pulling workspace",
+            .artifact_pull => "Downloading artifacts",
+            .artifact_publish => "Publishing artifacts",
+        };
+    }
+};
 
 pub const TaskMetadata = struct {
     id: []const u8,

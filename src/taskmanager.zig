@@ -137,6 +137,7 @@ pub const TaskManager = struct {
             mode: task_zig.SyncMode,
             /// Direction of the transfer.
             direction: task_zig.SyncDirection,
+            leg: remotemanager.LegKind,
             /// Lifecycle stage of the transfer.
             phase: remotemanager.SyncPhase,
             /// Files transferred so far.
@@ -387,6 +388,18 @@ pub const TaskManager = struct {
                 e.task_id,
                 "job_finished: '{s}' success={} message='{?s}' duration_ms={any}",
                 .{ e.job_name, e.success, e.message, e.duration_ms },
+            ),
+            .job_phase => |e| self.emitInfo(
+                e.task_id,
+                "job_{s}: '{s}' ({s})",
+                .{
+                    @tagName(e.status),
+                    e.job_name,
+                    if (e.activity) |activity| activity.label() else switch (e.status) {
+                        .syncing => "Syncing workspace",
+                        else => "Waiting for post-job work to settle",
+                    },
+                },
             ),
             .job_error => |e| self.emitInfo(
                 e.task_id,
@@ -802,12 +815,12 @@ pub const TaskManager = struct {
                         continue;
                     s.last_trigger_event_ns = now_ns;
 
-                    try triggerScheduler(s);
+                    try self.triggerScheduler(s);
                 }
             },
             .timeEvent => |te| {
                 const s = self.time_registrations.get(te.registration_id) orelse return;
-                try triggerScheduler(s);
+                try self.triggerScheduler(s);
             },
         }
     }
@@ -884,19 +897,25 @@ pub const TaskManager = struct {
                 self.gpa.free(e.task_id);
                 owned = false;
             },
-            .artifacts_pulled => |e| {
+            .post_job_finished => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
-                sched.onRemoteArtifacts(e.dispatch_id, e.success, e.workspace);
+                sched.onRemotePostJobFinished(e.dispatch_id, e.success, e.workspace);
                 self.gpa.free(e.task_id);
                 owned = false;
             },
             .sync_progress => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
+                if (e.phase == .started) sched.onRemoteTransferStarted(
+                    e.dispatch_id,
+                    e.direction,
+                    e.leg,
+                );
                 self.publishEvent(.{ .sync_progress = .{
                     .task_id = sched.task.id.value,
                     .dispatch_id = e.dispatch_id,
                     .mode = e.mode,
                     .direction = e.direction,
+                    .leg = e.leg,
                     .phase = e.phase,
                     .files_done = e.files_done,
                     .bytes_done = e.bytes_done,
@@ -909,15 +928,13 @@ pub const TaskManager = struct {
     }
 
     /// Start a run of the scheduler for a trigger event.
-    fn triggerScheduler(s: *Scheduler) !void {
-        switch (s.status) {
-            .waiting => try s.trigger(),
-            else => {
-                if (!s.retrigger) return;
-                s.forceStop(.retrigger);
-                try s.trigger();
-            },
+    fn triggerScheduler(self: *TaskManager, s: *Scheduler) !void {
+        if (s.status != .waiting) {
+            if (!s.retrigger) return;
+            s.forceStop(.retrigger);
         }
+        defer self.tasks_changed.store(true, .seq_cst);
+        try s.trigger();
     }
 
     /// Advance the schedulers. Returns true when some schedulers still have
@@ -937,7 +954,9 @@ pub const TaskManager = struct {
         var it = self.schedulers.valueIterator();
         while (it.next()) |s| switch (s.*.status) {
             .running => {
+                const was_finalizing = s.*.isFinalizing();
                 if (s.*.update(false)) pending_events = true;
+                if (was_finalizing != s.*.isFinalizing()) self.tasks_changed.store(true, .seq_cst);
                 if (s.*.status != .running) needs_followup = true;
             },
             .completed => {
@@ -1325,11 +1344,14 @@ pub const TaskManager = struct {
                 const selected_run_id = options.selected_run_id orelse continue;
                 const cur_id = meta.run_id orelse continue;
                 if (selected_run_id != cur_id) continue;
-                runs[idx].jobs = try self.datastore.getRunJobMetas(
+                const job_metas = try self.datastore.getRunJobMetas(
                     self.gpa,
                     task_id,
                     selected_run_id,
                 );
+                const jobs = try arena.alloc(snap.UiJobSnap, job_metas.len);
+                for (jobs, job_metas) |*job, job_meta| job.* = try .fromMeta(arena, job_meta);
+                runs[idx].jobs = jobs;
                 selected_run = &runs[idx];
             }
             break :blk runs;
@@ -1347,16 +1369,10 @@ pub const TaskManager = struct {
                 var jobs = try arena.alloc(snap.UiJobSnap, job_nodes.len);
 
                 for (job_nodes, 0..) |*node, i| {
-                    const job_meta = sched.job_metas.get(node.id) orelse unreachable;
-                    jobs[i] = .{
-                        .job_name = try arena.dupe(u8, job_meta.job_name),
-                        .status = if (sched.status == .waiting)
-                            .pending
-                        else
-                            job_meta.status,
-                        .start_time_ms = job_meta.start_time_ms,
-                        .end_time_ms = job_meta.end_time_ms,
-                    };
+                    const job = sched.job_states.get(node.id) orelse unreachable;
+                    jobs[i] = try .fromMeta(arena, job.meta);
+                    if (sched.status == .waiting) jobs[i].status = .pending;
+                    jobs[i].post_job_activity = job.post_job_activity;
                 }
                 break :jobs jobs;
             };
@@ -1370,7 +1386,7 @@ pub const TaskManager = struct {
                 .state = .{ .run = .{
                     .run_id = run_meta.run_id orelse unreachable,
                     .start_time = run_meta.start_time,
-                    .status = run_meta.status,
+                    .status = if (sched.isFinalizing()) .finalizing else .running,
                 } },
                 .jobs = jobs,
             };
@@ -1446,7 +1462,7 @@ pub const TaskManager = struct {
                         break :status switch (s.status) {
                             .inactive => .inactive,
                             .waiting => .waiting,
-                            .running => .running,
+                            .running => if (s.isFinalizing()) .finalizing else .running,
                             .interrupted => .interrupted,
                             .completed => switch (s.taskStatus()) {
                                 .success => .success,

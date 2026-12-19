@@ -640,7 +640,7 @@ fn handleRunEvent(
             try out.print(
                 "{s:<12} task={s} dispatch={x} {s}/{s} {s}: {d} files, {s}, {s}\n",
                 .{
-                    "sync",
+                    if (e.leg == .artifacts) "artifacts" else "sync",
                     sel.id(),
                     e.dispatch_id,
                     @tagName(e.direction),

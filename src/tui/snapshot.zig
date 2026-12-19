@@ -1,3 +1,4 @@
+const std = @import("std");
 const data = @import("../data.zig");
 
 /// Snapshot of the current state
@@ -18,9 +19,14 @@ pub const UiTaskStatus = enum(u8) {
     inactive,
     waiting,
     running,
+    finalizing,
     success,
     failed,
     interrupted,
+
+    pub fn isActiveRun(self: UiTaskStatus) bool {
+        return self == .running or self == .finalizing;
+    }
 };
 
 pub const TaskStateOptions = struct {
@@ -59,7 +65,7 @@ pub const UiTaskRunSnap = struct {
         run: struct {
             run_id: u64,
             start_time: i64,
-            status: data.TaskRunStatus = .running,
+            status: UiTaskStatus = .running,
         },
         /// Currently waiting for a trigger
         wait: void,
@@ -69,4 +75,19 @@ pub const UiTaskRunSnap = struct {
     jobs: []UiJobSnap = &.{},
 };
 
-pub const UiJobSnap = data.JobRunMetadata;
+pub const UiJobSnap = struct {
+    job_name: []const u8,
+    status: data.JobRunStatus,
+    start_time_ms: ?i64,
+    end_time_ms: ?i64,
+    post_job_activity: ?data.PostJobActivity = null,
+
+    pub fn fromMeta(arena: std.mem.Allocator, meta: data.JobRunMetadata) !UiJobSnap {
+        return .{
+            .job_name = try arena.dupe(u8, meta.job_name),
+            .status = meta.status,
+            .start_time_ms = meta.start_time_ms,
+            .end_time_ms = meta.end_time_ms,
+        };
+    }
+};

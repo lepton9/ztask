@@ -37,6 +37,11 @@ const Result = localrunner.Result;
 const LogEvent = localrunner.LogEvent;
 const LogQueue = localrunner.LogQueue;
 
+const JobState = struct {
+    meta: data.JobRunMetadata,
+    post_job_activity: ?data.PostJobActivity = null,
+};
+
 /// Work to store the artifacts of a finished job.
 const CollectionRequest = struct {
     node: *JobNode,
@@ -135,6 +140,12 @@ pub const EventSink = struct {
             message: ?[]const u8 = null,
             duration_ms: ?i64,
         },
+        job_phase: struct {
+            task_id: u64,
+            job_name: []const u8,
+            status: data.JobRunStatus,
+            activity: ?data.PostJobActivity,
+        },
         job_error: struct {
             task_id: u64,
             job_name: []const u8,
@@ -186,7 +197,7 @@ pub const Scheduler = struct {
     /// unique dispatch id.
     remote_jobs: std.AutoHashMapUnmanaged(u64, *JobNode) = .{},
     /// Pulls awaiting a terminal event, including after the job result.
-    remote_collections: std.AutoHashMapUnmanaged(u64, *JobNode) = .{},
+    remote_post_jobs: std.AutoHashMapUnmanaged(u64, *JobNode) = .{},
     /// Queue for completed jobs
     result_queue: std.Io.Queue(Result),
     /// Buffer for the `result_queue`.
@@ -205,8 +216,8 @@ pub const Scheduler = struct {
     run_logger: RunLogger,
     /// Metadata for the current task run.
     task_meta: data.TaskRunMetadata,
-    /// Metadatas for the jobs of the current task run.
-    job_metas: std.AutoHashMapUnmanaged(u64, data.JobRunMetadata),
+    /// Live state and metadata for jobs in the current run.
+    job_states: std.AutoHashMapUnmanaged(u64, JobState),
 
     /// Task starting timestamp.
     task_start_ts: ?std.Io.Timestamp = null,
@@ -274,7 +285,7 @@ pub const Scheduler = struct {
             .status = .inactive,
             .run_logger = try .init(io, gpa, tasks_path, task_meta.task_id),
             .task_meta = task_meta,
-            .job_metas = .{},
+            .job_states = .{},
             .event_sink = event_sink,
             .work_notify = work_notify,
         };
@@ -289,13 +300,13 @@ pub const Scheduler = struct {
         try scheduler.validateDAG();
 
         try scheduler.active_runners.ensureTotalCapacity(gpa, @intCast(node_n));
-        try scheduler.job_metas.ensureTotalCapacity(gpa, @intCast(node_n));
+        try scheduler.job_states.ensureTotalCapacity(gpa, @intCast(node_n));
         try scheduler.remote_jobs.ensureTotalCapacity(gpa, @intCast(node_n));
-        try scheduler.remote_collections.ensureTotalCapacity(gpa, @intCast(node_n));
+        try scheduler.remote_post_jobs.ensureTotalCapacity(gpa, @intCast(node_n));
         for (scheduler.nodes) |*node| {
             node.id = @intFromPtr(node); // Set temporary ID for job node
-            scheduler.job_metas.putAssumeCapacity(node.id, .{
-                .job_name = node.ptr.name,
+            scheduler.job_states.putAssumeCapacity(node.id, .{
+                .meta = .{ .job_name = node.ptr.name },
             });
         }
 
@@ -318,7 +329,7 @@ pub const Scheduler = struct {
         self.queue.deinit(self.gpa);
         self.active_runners.deinit(self.gpa);
         self.remote_jobs.deinit(self.gpa);
-        self.remote_collections.deinit(self.gpa);
+        self.remote_post_jobs.deinit(self.gpa);
 
         self.result_queue.close(self.io);
         while (true) {
@@ -333,9 +344,9 @@ pub const Scheduler = struct {
         self.log_queue.deinit(self.gpa);
         self.run_logger.deinit(self.gpa);
         self.task_meta.deinit(self.gpa);
-        var meta_it = self.job_metas.iterator();
-        while (meta_it.next()) |entry| entry.value_ptr.reset(self.gpa);
-        self.job_metas.deinit(self.gpa);
+        var job_it = self.job_states.valueIterator();
+        while (job_it.next()) |job| job.meta.reset(self.gpa);
+        self.job_states.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -412,7 +423,7 @@ pub const Scheduler = struct {
         self.status = .running;
 
         self.cancelAllRemoteJobs();
-        self.cancelRemoteCollections();
+        self.cancelRemotePostJobs();
 
         // Clear stale artifact collections
         while (self.collection_done.pop()) |done| {
@@ -423,8 +434,9 @@ pub const Scheduler = struct {
         // Reset job nodes
         for (self.nodes) |*node| {
             node.reset();
-            const job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
-            self.run_logger.initJobMeta(self.gpa, job_meta) catch {};
+            const job = self.job_states.getPtr(node.id) orelse unreachable;
+            job.post_job_activity = null;
+            self.run_logger.initJobMeta(self.gpa, &job.meta) catch {};
         }
 
         // Find nodes without dependencies
@@ -455,7 +467,7 @@ pub const Scheduler = struct {
         node.status = .running;
 
         self.active_runners.putAssumeCapacity(node, runner);
-        var job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
+        const job_meta = &(self.job_states.getPtr(node.id) orelse unreachable).meta;
         job_meta.status = .running;
         self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
         const exec_mode: ExecMode = if (self.attach_job) |attach_name|
@@ -477,10 +489,6 @@ pub const Scheduler = struct {
     fn runNextJobRemote(self: *Scheduler) void {
         const node = self.queue.pop() orelse return;
         node.status = .running;
-
-        var job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
-        job_meta.status = .running;
-        self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
 
         // A job-level sync spec overrides the task-level one
         var sync_spec: ?task_zig.SyncSpec = null;
@@ -538,9 +546,8 @@ pub const Scheduler = struct {
             return;
         };
         self.remote_jobs.putAssumeCapacity(dispatch_id, node);
-        if (store != null) {
-            self.remote_collections.putAssumeCapacity(dispatch_id, node);
-            self.pending_collections += 1;
+        if (store != null or (sync_spec != null and sync_spec.?.pullsWorkspace())) {
+            self.remote_post_jobs.putAssumeCapacity(dispatch_id, node);
         }
     }
 
@@ -573,8 +580,12 @@ pub const Scheduler = struct {
         } });
 
         self.cancelAllRemoteJobs();
-        self.cancelRemoteCollections();
+        self.cancelRemotePostJobs();
         self.cancelCollections();
+        for (self.nodes) |*node| {
+            const job = self.job_states.getPtr(node.id) orelse unreachable;
+            if (job.meta.status == .finalizing) self.skipJob(node);
+        }
 
         // Force stop running local runners
         var it = self.active_runners.iterator();
@@ -637,7 +648,7 @@ pub const Scheduler = struct {
             const dispatch_id = entry.key_ptr.*;
             self.remote_manager.cancelJob(dispatch_id) catch {};
             _ = self.remote_jobs.remove(dispatch_id);
-            if (self.remote_collections.remove(dispatch_id)) self.pending_collections -= 1;
+            _ = self.remote_post_jobs.remove(dispatch_id);
             break;
         }
     }
@@ -647,22 +658,47 @@ pub const Scheduler = struct {
         var remote_it = self.remote_jobs.iterator();
         while (remote_it.next()) |entry| {
             self.remote_manager.cancelJob(entry.key_ptr.*) catch {};
+            _ = self.remote_post_jobs.remove(entry.key_ptr.*);
         }
         self.remote_jobs.clearRetainingCapacity();
     }
 
-    /// Cancel all the pending remote artifact collections.
-    fn cancelRemoteCollections(self: *Scheduler) void {
-        var it = self.remote_collections.keyIterator();
+    /// Cancel all the pending remote post-job transfers.
+    fn cancelRemotePostJobs(self: *Scheduler) void {
+        var it = self.remote_post_jobs.keyIterator();
         while (it.next()) |dispatch_id| {
             self.remote_manager.cancelJob(dispatch_id.*) catch {};
         }
-        self.pending_collections -= self.remote_collections.count();
-        self.remote_collections.clearRetainingCapacity();
+        self.remote_post_jobs.clearRetainingCapacity();
     }
 
-    /// Take ownership of a download only if it still belongs to this run.
-    pub fn onRemoteArtifacts(
+    /// Update the live phase when the remote manager starts a transfer.
+    pub fn onRemoteTransferStarted(
+        self: *Scheduler,
+        dispatch_id: u64,
+        direction: task_zig.SyncDirection,
+        leg: remote.LegKind,
+    ) void {
+        if (direction == .push) {
+            const node = self.remoteJobNode(dispatch_id) orelse return;
+            self.setJobPhase(node, .syncing, null);
+        } else {
+            const node = self.remote_post_jobs.get(dispatch_id) orelse return;
+            const job = self.job_states.getPtr(node.id) orelse unreachable;
+            const activity: data.PostJobActivity = switch (leg) {
+                .workspace => .workspace_pull,
+                .artifacts => .artifact_pull,
+            };
+            if (job.meta.status == .finalizing) {
+                self.setJobPhase(node, .finalizing, activity);
+            } else {
+                job.post_job_activity = activity;
+            }
+        }
+    }
+
+    /// Take ownership of a settled download only if it belongs to this run.
+    pub fn onRemotePostJobFinished(
         self: *Scheduler,
         dispatch_id: u64,
         success: bool,
@@ -670,19 +706,18 @@ pub const Scheduler = struct {
     ) void {
         var workspace: ?remote.ArtifactWorkspace = downloaded;
         defer if (workspace) |*owned| owned.deinit();
-        const entry = self.remote_collections.fetchRemove(dispatch_id) orelse return;
-        self.pending_collections -= 1;
-        if (self.status != .running or workspace == null) return;
+        const entry = self.remote_post_jobs.fetchRemove(dispatch_id) orelse return;
+        if (self.status != .running) return;
 
         const node = entry.value;
+        const source = workspace orelse return self.finishPostJob(node);
         const store = self.run_logger.jobArtifactsPath(self.gpa, node.ptr.name) catch |err| {
             log.warn("Failed to resolve artifact directory of job '{s}': {s}", .{
                 node.ptr.name,
                 @errorName(err),
             });
-            return;
+            return self.finishPostJob(node);
         };
-        const source = workspace.?;
         workspace = null;
         self.queueCollection(.{
             .node = node,
@@ -697,8 +732,10 @@ pub const Scheduler = struct {
     fn skipJob(self: *Scheduler, node: *JobNode) void {
         node.status = .skipped;
         // Log job metadata
-        var job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
+        const job = self.job_states.getPtr(node.id) orelse unreachable;
+        const job_meta = &job.meta;
         job_meta.status = .interrupted;
+        job.post_job_activity = null;
         job_meta.end_time_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
     }
@@ -712,6 +749,7 @@ pub const Scheduler = struct {
         var pending = self.handleLogs(full_drain);
         if (self.handleResults(full_drain)) pending = true;
         if (self.handleCollections(full_drain)) pending = true;
+        if (self.status == .running) self.tryCompleteTask();
         return pending;
     }
 
@@ -756,12 +794,10 @@ pub const Scheduler = struct {
                 started.untilNow(self.io, .awake).toNanoseconds() >= DRAIN_BUDGET_NS)
                 return !self.collection_done.empty();
 
-            var done = self.collection_done.pop() orelse {
-                if (self.status == .running) self.tryCompleteTask();
-                return false;
-            };
+            var done = self.collection_done.pop() orelse return false;
             self.pending_collections -= 1;
             defer done.deinit(self.io, self.gpa);
+            defer self.finishPostJob(done.node);
             if (done.publication) |publication| publishArtifactStore(
                 self.io,
                 .cwd(),
@@ -792,8 +828,12 @@ pub const Scheduler = struct {
             defer event.deinit(self.gpa);
             switch (event) {
                 .job_started => |e| {
-                    var job_meta = self.job_metas.getPtr(e.job_id) orelse unreachable;
+                    const job_meta = &(self.job_states.getPtr(e.job_id) orelse unreachable).meta;
                     job_meta.start_time_ms = e.timestamp_ms;
+                    switch (job_meta.status) {
+                        .pending, .syncing => job_meta.status = .running,
+                        else => {},
+                    }
                     self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
 
                     self.emitEvent(.{ .job_started = .{
@@ -802,13 +842,12 @@ pub const Scheduler = struct {
                     } });
                 },
                 .job_output => |e| {
-                    const job_meta = self.job_metas.getPtr(e.job_id) orelse unreachable;
+                    const job_meta = &(self.job_states.getPtr(e.job_id) orelse unreachable).meta;
                     self.run_logger.appendJobLog(self.gpa, job_meta, e.data) catch {};
                 },
                 .job_finished => |e| {
-                    var job_meta = self.job_metas.getPtr(e.job_id) orelse unreachable;
+                    const job_meta = &(self.job_states.getPtr(e.job_id) orelse unreachable).meta;
                     job_meta.end_time_ms = e.timestamp_ms;
-                    job_meta.status = if (e.success) .success else .failed;
                     self.run_logger.logJobMetadata(self.gpa, job_meta) catch {};
 
                     self.emitEvent(.{ .job_finished = .{
@@ -831,6 +870,9 @@ pub const Scheduler = struct {
 
     /// Handle a completed job
     fn onJobCompleted(self: *Scheduler, node: *JobNode, result: ExecResult) void {
+        if (node.status != .running) return;
+        var post_job_pending = false;
+
         // Untrack the remote dispatch of the job if there is one
         if (result.runner == .remote) {
             var it = self.remote_jobs.iterator();
@@ -838,9 +880,8 @@ pub const Scheduler = struct {
                 if (entry.value_ptr.* != node) continue;
                 const dispatch_id = entry.key_ptr.*;
                 _ = self.remote_jobs.remove(dispatch_id);
-                if (result.err != null and self.remote_collections.remove(dispatch_id)) {
-                    self.pending_collections -= 1;
-                }
+                if (result.err != null) _ = self.remote_post_jobs.remove(dispatch_id);
+                post_job_pending = self.remote_post_jobs.contains(dispatch_id);
                 break;
             }
         }
@@ -868,15 +909,12 @@ pub const Scheduler = struct {
         }
         node.status = status;
 
-        // Queue collection of the declared artifacts of the finished job
-        self.collectArtifacts(node, result.success);
-
-        for (node.getDependents()) |dep| {
-            dep.dependencyDone();
-            if (dep.readyToRun()) {
-                dep.status = .ready;
-                self.queue.appendAssumeCapacity(dep);
-            }
+        if (result.runner == .local) self.collectArtifacts(node, result.success);
+        const job = self.job_states.getPtr(node.id) orelse unreachable;
+        if (post_job_pending or job.post_job_activity == .artifact_publish) {
+            self.setJobPhase(node, .finalizing, job.post_job_activity);
+        } else {
+            self.settleJob(node);
         }
         if (self.status == .running) {
             self.tryScheduleJobs();
@@ -884,13 +922,68 @@ pub const Scheduler = struct {
         }
     }
 
+    fn setJobPhase(
+        self: *Scheduler,
+        node: *const JobNode,
+        status: data.JobRunStatus,
+        activity: ?data.PostJobActivity,
+    ) void {
+        const job = self.job_states.getPtr(node.id) orelse unreachable;
+        const status_changed = job.meta.status != status;
+        if (!status_changed and job.post_job_activity == activity) return;
+        job.meta.status = status;
+        job.post_job_activity = activity;
+        if (status_changed) self.run_logger.logJobMetadata(self.gpa, &job.meta) catch {};
+        self.emitEvent(.{ .job_phase = .{
+            .task_id = self.task.id.value,
+            .job_name = job.meta.job_name,
+            .status = status,
+            .activity = activity,
+        } });
+    }
+
+    fn finishPostJob(self: *Scheduler, node: *JobNode) void {
+        const job = self.job_states.getPtr(node.id) orelse unreachable;
+        job.post_job_activity = null;
+        if (job.meta.status != .finalizing) return;
+        self.settleJob(node);
+        if (self.status == .running) self.tryScheduleJobs();
+    }
+
+    fn settleJob(self: *Scheduler, node: *JobNode) void {
+        const job = self.job_states.getPtr(node.id) orelse unreachable;
+        job.post_job_activity = null;
+        job.meta.status = if (node.status == .success) .success else .failed;
+        self.run_logger.logJobMetadata(self.gpa, &job.meta) catch {};
+
+        if (node.status != .success or self.status != .running) return;
+        for (node.getDependents()) |dep| {
+            dep.dependencyDone();
+            if (dep.readyToRun()) {
+                dep.status = .ready;
+                self.queue.appendAssumeCapacity(dep);
+            }
+        }
+    }
+
+    /// Return if the scheduler has ran every job and is in the finalizing phase.
+    pub fn isFinalizing(self: *const Scheduler) bool {
+        if (self.pending_collections == 0 and self.remote_post_jobs.count() == 0)
+            return false;
+        for (self.nodes) |node| switch (node.status) {
+            .pending, .ready, .running => return false,
+            else => {},
+        };
+        return true;
+    }
+
     /// Queue collection of the declared artifacts of a finished local
     /// job into the run's artifact directory.
     fn collectArtifacts(self: *Scheduler, node: *JobNode, success: bool) void {
-        if (node.ptr.artifacts.len == 0) return;
+        for (node.ptr.artifacts) |spec| {
+            if (artifacts.isActive(spec, success)) break;
+        } else return;
         if (self.status != .running) return;
-
-        if (node.ptr.run_on == .remote) return;
 
         const workspace = task_zig.normalizePath(
             self.io,
@@ -929,6 +1022,12 @@ pub const Scheduler = struct {
     /// Run artifact collection concurrently. Runs on the caller thread if
     /// concurrency is unavailable.
     fn queueCollection(self: *Scheduler, request: CollectionRequest) void {
+        const job = self.job_states.getPtr(request.node.id) orelse unreachable;
+        if (job.meta.status == .finalizing) {
+            self.setJobPhase(request.node, .finalizing, .artifact_publish);
+        } else {
+            job.post_job_activity = .artifact_publish;
+        }
         self.pending_collections += 1;
         self.collection_group.concurrent(self.io, runCollection, .{
             self, request,
@@ -1024,7 +1123,7 @@ pub const Scheduler = struct {
         node: *JobNode,
         records: ?[]data.ArtifactRecord,
     ) void {
-        var job_meta = self.job_metas.getPtr(node.id) orelse unreachable;
+        const job_meta = &(self.job_states.getPtr(node.id) orelse unreachable).meta;
         if (job_meta.artifacts) |old| data.ArtifactRecord.freeSlice(self.gpa, old);
         job_meta.artifacts = records;
         if (records != null) self.run_logger.logJobMetadata(self.gpa, job_meta) catch |err|
@@ -1042,7 +1141,7 @@ pub const Scheduler = struct {
 
     /// Check if task is being executed
     fn allJobsCompleted(self: *Scheduler) bool {
-        if (self.pending_collections != 0) return false;
+        if (self.pending_collections != 0 or self.remote_post_jobs.count() != 0) return false;
         for (self.nodes) |node| switch (node.status) {
             .pending, .running, .ready => return false,
             else => continue,

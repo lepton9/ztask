@@ -210,7 +210,7 @@ fn syncProducerDoneHook(ptr: *anyopaque, t: *sync.Transfer) void {
 }
 
 /// Kind of a tracked transfer leg.
-const LegKind = enum { workspace, artifacts };
+pub const LegKind = enum { workspace, artifacts };
 
 /// Immutable fields of a transfer's sync events.
 const SyncLabel = struct {
@@ -244,6 +244,7 @@ fn syncProgressHook(ptr: *anyopaque, t: *sync.Transfer, p: sync.Transfer.Progres
         t.id,
         label.mode,
         label.direction,
+        label.leg,
         .progress,
         p.files,
         p.bytes,
@@ -292,10 +293,11 @@ pub const RemoteEvent = union(enum) {
         /// Owned result.
         result: ExecResult,
     },
-    artifacts_pulled: struct {
+    post_job_finished: struct {
         /// Owned copy of the task id the job belongs to.
         task_id: []u8,
         dispatch_id: u64,
+        /// Command result used to select artifact policies.
         success: bool,
         workspace: ?ArtifactWorkspace,
     },
@@ -307,6 +309,7 @@ pub const RemoteEvent = union(enum) {
         mode: SyncMode,
         /// Direction of the transfer.
         direction: SyncDirection,
+        leg: LegKind,
         /// Lifecycle stage of the transfer.
         phase: SyncPhase,
         /// Files transferred so far.
@@ -333,7 +336,7 @@ pub const RemoteEvent = union(enum) {
                 var result = e.result;
                 result.deinit(gpa);
             },
-            .artifacts_pulled => |e| {
+            .post_job_finished => |e| {
                 gpa.free(e.task_id);
                 if (e.workspace) |workspace| {
                     var owned = workspace;
@@ -620,8 +623,7 @@ pub const RemoteManager = struct {
         const pull = if (artifact_pull) |inputs| try inputs.dupe(self.gpa) else null;
         errdefer if (pull) |inputs| inputs.deinit(self.gpa);
 
-        const retain = pull != null or (sync_s != null and
-            (sync_s.?.direction == .pull or sync_s.?.direction == .both));
+        const retain = pull != null or (sync_s != null and sync_s.?.pullsWorkspace());
 
         const run_job_payload = try protocol.serialize(self.gpa, .{ .run_job = .{
             .job_id = dispatch_id,
@@ -877,8 +879,7 @@ pub const RemoteManager = struct {
         // The workspace pull runs for successful jobs whose sync
         // collects the workspace back. A failed run is never pulled.
         const sync_pull: bool =
-            msg.success and spec != null and spec.?.mode != .none and
-            (spec.?.direction == .pull or spec.?.direction == .both);
+            msg.success and spec != null and spec.?.pullsWorkspace();
 
         if (sync_pull) req.pushPhase(.workspace_pull);
 
@@ -1399,6 +1400,7 @@ pub const RemoteManager = struct {
             job_id,
             mode,
             direction,
+            syncLabel(self.syncs.get(job_id).?).leg,
             .started,
             0,
             0,
@@ -1460,6 +1462,7 @@ pub const RemoteManager = struct {
                 job_id,
                 spec.mode,
                 .pull,
+                .workspace,
                 .failed,
                 0,
                 0,
@@ -1558,6 +1561,7 @@ pub const RemoteManager = struct {
         dispatch_id: u64,
         mode: SyncMode,
         direction: SyncDirection,
+        leg: LegKind,
         phase: SyncPhase,
         files_done: usize,
         bytes_done: u64,
@@ -1570,6 +1574,7 @@ pub const RemoteManager = struct {
             .dispatch_id = dispatch_id,
             .mode = mode,
             .direction = direction,
+            .leg = leg,
             .phase = phase,
             .files_done = files_done,
             .bytes_done = bytes_done,
@@ -1594,6 +1599,7 @@ pub const RemoteManager = struct {
                 st.id,
                 label.mode,
                 label.direction,
+                label.leg,
                 phase,
                 p.files,
                 p.bytes,
@@ -1612,6 +1618,7 @@ pub const RemoteManager = struct {
             st.id,
             spec.mode,
             .pull,
+            .workspace,
             phase,
             p.files,
             p.bytes,
@@ -1960,10 +1967,11 @@ pub const RemoteManager = struct {
         self.emitEvent(event) catch {};
     }
 
-    /// Finish an artifact obligation and free the removed dispatch entry.
+    /// Settle post-job work and free the removed dispatch entry.
     fn dropDispatchEntry(self: *RemoteManager, req: *DispatchRequest) void {
-        if (req.artifact_pull != null and req.result_emitted) {
-            const event: RemoteEvent = .{ .artifacts_pulled = .{
+        const workspace_pull = if (req.sync) |spec| spec.pullsWorkspace() else false;
+        if (req.result_emitted and (workspace_pull or req.artifact_pull != null)) {
+            const event: RemoteEvent = .{ .post_job_finished = .{
                 .task_id = req.task_id,
                 .dispatch_id = req.dispatch_id,
                 .success = req.job_success,
@@ -2338,7 +2346,7 @@ test "pull disconnect settles pending artifacts without repeating the job result
                 try expect(p.direction == .pull);
                 saw_failed = true;
             },
-            .artifacts_pulled => |pulled| {
+            .post_job_finished => |pulled| {
                 try expect(!settled_artifacts);
                 try expect(pulled.dispatch_id == 7 and pulled.success and pulled.workspace == null);
                 settled_artifacts = true;
@@ -2741,7 +2749,7 @@ test "sync_stall_reaper_fails_and_disconnects" {
                 try expectEqualStrings("stall-task", progress.task_id);
                 sync_failed_count += 1;
             },
-            .job_started, .job_output, .artifacts_pulled => {},
+            .job_started, .job_output, .post_job_finished => {},
         }
     }
     try expect(sync_failed_count == 2);

@@ -383,15 +383,32 @@ pub const AgentServer = struct {
     }
 };
 
-/// The test-side endpoint of an accepted agent connection.
+/// The test-side endpoint of an agent connection.
 pub const AgentConn = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     stream: std.Io.net.Stream,
     reader: Connection.Reader,
     writer: Connection.Writer,
+    /// Limit each message read, including any skipped frames.
+    read_timeout: std.Io.Timeout = .none,
     /// Set by `close`: the socket handle is gone.
     closed: bool = false,
+
+    pub fn connect(io: std.Io, gpa: std.mem.Allocator, address: std.Io.net.IpAddress) !*AgentConn {
+        const stream = try address.connect(io, .{ .mode = .stream });
+        errdefer stream.close(io);
+        const self = try gpa.create(AgentConn);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .io = io,
+            .gpa = gpa,
+            .stream = stream,
+            .reader = try Connection.Reader.init(io, gpa, stream),
+            .writer = Connection.Writer.init(io, gpa, stream),
+        };
+        return self;
+    }
 
     pub fn deinit(self: *AgentConn) void {
         self.writer.deinit();
@@ -478,7 +495,7 @@ pub const AgentConn = struct {
         self: *AgentConn,
         comptime tag: std.meta.Tag(protocol.Msg),
     ) !protocol.OwnedMsg {
-        return readTaggedMsg(self.gpa, &self.reader, tag);
+        return self.readWithTimeout(tag, readTaggedMsg);
     }
 
     /// Read exactly one frame and require it to carry `tag`.
@@ -486,7 +503,44 @@ pub const AgentConn = struct {
         self: *AgentConn,
         comptime tag: std.meta.Tag(protocol.Msg),
     ) !protocol.OwnedMsg {
-        return expectTaggedMsg(self.gpa, &self.reader, tag);
+        return self.readWithTimeout(tag, expectTaggedMsg);
+    }
+
+    fn readWithTimeout(
+        self: *AgentConn,
+        comptime tag: std.meta.Tag(protocol.Msg),
+        comptime read: anytype,
+    ) !protocol.OwnedMsg {
+        if (self.read_timeout == .none) return read(self.gpa, &self.reader, tag);
+
+        const Read = struct {
+            fn run(conn: *AgentConn) anyerror!protocol.OwnedMsg {
+                return read(conn.gpa, &conn.reader, tag);
+            }
+        };
+        const Result = union(enum) {
+            message: anyerror!protocol.OwnedMsg,
+            deadline: std.Io.Cancelable!void,
+        };
+        var buffer: [2]Result = undefined;
+        var select: std.Io.Select(Result) = .init(self.io, &buffer);
+        defer while (select.cancel()) |result| {
+            if (result == .message) {
+                if (result.message) |msg| msg.deinit() else |_| {}
+            }
+        };
+        try select.concurrent(.deadline, std.Io.Timeout.sleep, .{
+            self.read_timeout.toDeadline(self.io), self.io,
+        });
+        try select.concurrent(.message, Read.run, .{self});
+        switch (try select.await()) {
+            .message => |msg| return msg,
+            .deadline => |timer| {
+                try timer;
+                std.debug.print("Timed out waiting for `{s}`\n", .{@tagName(tag)});
+                return error.Timeout;
+            },
+        }
     }
 
     /// Require the next `sync_ack` frame to complete `job_id`.

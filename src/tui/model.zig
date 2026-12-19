@@ -627,7 +627,7 @@ pub const Model = struct {
             self.task_split.selected_task_view.resetView();
             // Auto-display the last finished run of the selected task that
             // the user has not seen yet.
-            if (t.status != .running) if (self.unseenRun(t)) |last| {
+            if (!t.status.isActiveRun()) if (self.unseenRun(t)) |last| {
                 self.task_split.selected_task_view.selected_run_id =
                     last.run_id;
                 self.task_split.selected_task_view.auto_pinned = true;
@@ -636,7 +636,7 @@ pub const Model = struct {
 
         const view = &self.task_split.selected_task_view;
         // Auto-display a finished run the user has not seen yet.
-        if (view.selected_run_id == null and t.status != .running) {
+        if (view.selected_run_id == null and !t.status.isActiveRun()) {
             if (self.unseenRun(t)) |last| {
                 view.selected_run_id = last.run_id;
                 view.auto_pinned = true;
@@ -1815,6 +1815,14 @@ const TaskView = struct {
                     },
                     .pending => |s| .{ .text = @tagName(s), .color = COLOR_YELLOW },
                     .running => |s| .{ .text = @tagName(s), .color = COLOR_CYAN },
+                    .syncing => .{ .text = "Syncing workspace", .color = COLOR_CYAN },
+                    .finalizing => .{
+                        .text = if (job.post_job_activity) |activity|
+                            activity.label()
+                        else
+                            "Finalizing",
+                        .color = COLOR_CYAN,
+                    },
                 };
 
                 segments[0] = .{
@@ -2132,7 +2140,7 @@ const TaskListItem = struct {
         const tag: StatusText = blk: {
             // Unseen finished results are highlighted until the task is
             // checked by selecting it.
-            if (self.task.status != .running) {
+            if (!self.task.status.isActiveRun()) {
                 if (self.model.unseenRun(self.task)) |last| {
                     break :blk .{
                         .text = @tagName(last.status),
@@ -2147,7 +2155,7 @@ const TaskListItem = struct {
             break :blk switch (self.task.status) {
                 .inactive => .{},
                 .waiting => |s| .{ .text = @tagName(s), .color = COLOR_YELLOW },
-                .running => |s| .{ .text = @tagName(s), .color = COLOR_CYAN },
+                .running, .finalizing => |s| .{ .text = @tagName(s), .color = COLOR_CYAN },
                 else => |s| .{ .text = @tagName(s) },
             };
         };

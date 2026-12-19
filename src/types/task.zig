@@ -520,6 +520,11 @@ pub const SyncSpec = struct {
         for (self.exclude) |pattern| gpa.free(pattern);
         if (self.exclude.len > 0) gpa.free(self.exclude);
     }
+
+    pub fn pullsWorkspace(self: SyncSpec) bool {
+        return self.mode != .none and
+            (self.direction == .pull or self.direction == .both);
+    }
 };
 
 pub const RemoteRunSpec = struct {
