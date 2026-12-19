@@ -478,6 +478,12 @@ pub const SyncDirection = enum(u8) {
     both = 3,
 };
 
+/// Compression of workspace file data in transit.
+pub const SyncCompression = enum(u8) {
+    none = 0,
+    zlib = 1,
+};
+
 /// Workspace sync specification of remote jobs.
 pub const SyncSpec = struct {
     /// Manager-side root of the transfer, relative to the task cwd.
@@ -487,6 +493,8 @@ pub const SyncSpec = struct {
     mode: SyncMode = .ephemeral,
     /// Which way data flows for this transfer.
     direction: SyncDirection = .push,
+    /// Compression method used for transferring the file chunks.
+    compression: SyncCompression = .none,
     /// Glob patterns (`/`-separated, workspace-relative) excluded
     /// from the transfer.
     exclude: []const []const u8 = &.{},
@@ -511,6 +519,7 @@ pub const SyncSpec = struct {
             .root = root,
             .mode = self.mode,
             .direction = self.direction,
+            .compression = self.compression,
             .exclude = exclude,
         };
     }

@@ -991,11 +991,7 @@ pub const RemoteManager = struct {
         }
         const entry = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
         if (!entry.sentOver(agent.fd())) return;
-        st.receive(.{ .chunk = .{
-            .path = msg.path,
-            .offset = msg.offset,
-            .data = msg.data,
-        } });
+        st.receiveWireChunk(msg);
     }
 
     /// Complete one file of a pull transfer, then pump it.
@@ -1260,7 +1256,7 @@ pub const RemoteManager = struct {
         const spec = entry.sync orelse return error.NoSyncSpec;
         const roles = try self.workspaceRoles(entry, direction);
         const serve: sync.Transfer.Serve = if (spec.mode == .persistent) .requests else .stream;
-        return self.trackTransfer(agent, entry, .workspace, direction, spec.mode, roles, serve);
+        return self.trackTransfer(agent, entry, .workspace, direction, spec.mode, roles, serve, spec.compression);
     }
 
     /// Create and track a transfer leg of a dispatch.
@@ -1273,6 +1269,7 @@ pub const RemoteManager = struct {
         mode: SyncMode,
         roles_in: sync.Transfer.Roles,
         serve: sync.Transfer.Serve,
+        compression: protocol.SyncCompression,
     ) !*sync.Transfer {
         std.debug.assert(direction != .both);
         const job_id = entry.dispatch_id;
@@ -1292,6 +1289,7 @@ pub const RemoteManager = struct {
                 self.gpa,
                 &agent.workers.outbox,
                 job_id,
+                if (roles.sender != null) compression else .none,
             );
             errdefer wire_link.deinit();
 
@@ -1380,6 +1378,7 @@ pub const RemoteManager = struct {
             spec.mode,
             spec.exclude,
             null,
+            spec.compression,
         );
     }
 
@@ -1392,6 +1391,7 @@ pub const RemoteManager = struct {
         mode: SyncMode,
         exclude: []const []const u8,
         include: ?[]const []const u8,
+        compression: protocol.SyncCompression,
     ) !void {
         const job_id = entry.dispatch_id;
 
@@ -1420,6 +1420,7 @@ pub const RemoteManager = struct {
             .job_name = entry.job_name,
             .mode = mode,
             .direction = direction,
+            .compression = compression,
             .exclude = .fromSlice(exclude),
             .include = if (include) |patterns| .fromSlice(patterns) else null,
         } });
@@ -1507,8 +1508,8 @@ pub const RemoteManager = struct {
 
         const mode: SyncMode = if (entry.sync) |spec| spec.mode else .none;
         const roles = try self.artifactRoles(entry, pull.store);
-        _ = try self.trackTransfer(agent, entry, .artifacts, .pull, mode, roles, .requests);
-        try self.announceTransfer(agent, entry, .pull, mode, &.{}, include.items);
+        _ = try self.trackTransfer(agent, entry, .artifacts, .pull, mode, roles, .requests, .none);
+        try self.announceTransfer(agent, entry, .pull, mode, &.{}, include.items, .none);
     }
 
     /// Returns the transfer roles for receiving artifacts for a job.
@@ -2561,7 +2562,7 @@ fn testTransferServe(
     job_id: u64,
     serve: sync.Transfer.Serve,
 ) !*sync.Transfer {
-    const wire_link = try sync.WireLink.init(gpa, writer, job_id);
+    const wire_link = try sync.WireLink.init(gpa, writer, job_id, .none);
     const st = try sync.Transfer.init(io, gpa, .{
         .sender = try sync.Sender.init(io, gpa, source_root, &.{}),
     }, .{
@@ -2580,7 +2581,7 @@ fn testPullTransfer(
     dest_root: []const u8,
     job_id: u64,
 ) !*sync.Transfer {
-    const wire_link = try sync.WireLink.init(gpa, writer, job_id);
+    const wire_link = try sync.WireLink.init(gpa, writer, job_id, .none);
     var ws = try sync.openDestination(io, gpa, dest_root);
     errdefer ws.deinit();
     const st = try sync.Transfer.init(io, gpa, .{

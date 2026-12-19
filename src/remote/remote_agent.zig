@@ -448,7 +448,12 @@ pub const RemoteAgent = struct {
     fn startTransfer(self: *RemoteAgent, msg: protocol.SyncBeginMsg) !*sync.Transfer {
         try sync.validate(msg);
         const workers = self.workers orelse return error.Closed;
-        const wire_link = try sync.WireLink.init(self.gpa, &workers.outbox, msg.job_id);
+        const wire_link = try sync.WireLink.init(
+            self.gpa,
+            &workers.outbox,
+            msg.job_id,
+            if (msg.direction == .pull) msg.compression else .none,
+        );
         errdefer wire_link.deinit();
 
         const roles: sync.Transfer.Roles = switch (msg.direction) {
@@ -545,11 +550,7 @@ pub const RemoteAgent = struct {
             log.debug("Ignoring file chunk for unknown sync {x}", .{msg.job_id});
             return;
         };
-        st.receive(.{ .chunk = .{
-            .path = msg.path,
-            .offset = msg.offset,
-            .data = msg.data,
-        } });
+        st.receiveWireChunk(msg);
     }
 
     /// Complete one file of an in-flight transfer, then pump the transfer.

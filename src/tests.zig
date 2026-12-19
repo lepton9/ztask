@@ -1519,7 +1519,7 @@ test "remote_sync_pull_collects_job_outputs" {
     try expect(remote.dispatched_jobs.count() == 0);
 }
 
-test "remote_sync_both_pushes_runs_and_pulls" {
+test "remote_sync_both_compresses_push_and_pull" {
     var env: TestEnv = try .init();
     defer env.deinit();
     const io = env.io;
@@ -1528,7 +1528,9 @@ test "remote_sync_both_pushes_runs_and_pulls" {
     // The local root is the push source and the pull destination
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", "world");
+    var content: [2 * protocol.SYNC_CHUNK_SIZE + 5]u8 = @splat('w');
+    @memcpy(content[content.len - 5 ..], "world");
+    const root = try testutil.tmpSourceRoot(io, gpa, tmp.dir, "hello.txt", &content);
     defer gpa.free(root);
 
     var events = testutil.RemoteEventSink.init(io, gpa);
@@ -1558,7 +1560,7 @@ test "remote_sync_both_pushes_runs_and_pulls" {
         "build",
         agent_spec,
         &steps,
-        .{ .root = root, .mode = .ephemeral, .direction = .both },
+        .{ .root = root, .mode = .ephemeral, .direction = .both, .compression = .zlib },
         null,
     );
 
@@ -1598,12 +1600,12 @@ test "remote_sync_both_pushes_runs_and_pulls" {
     defer gpa.free(out_path);
     const out = try std.Io.Dir.cwd().readFileAlloc(io, out_path, gpa, .unlimited);
     defer gpa.free(out);
-    try expectEqualStrings("world", out);
+    try expectEqualStrings(&content, out);
     const hello_path = try std.fs.path.join(gpa, &.{ root, "hello.txt" });
     defer gpa.free(hello_path);
     const hello = try std.Io.Dir.cwd().readFileAlloc(io, hello_path, gpa, .unlimited);
     defer gpa.free(hello);
-    try expectEqualStrings("world", hello);
+    try expectEqualStrings(&content, hello);
 
     // The run's staging workspace died with the settled collection
     const staging = try env.stagingPath("both-task", "build", dispatch_id);

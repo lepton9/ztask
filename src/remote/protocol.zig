@@ -71,8 +71,8 @@ comptime {
         @compileError("`manifest` frame budget exceeds MAX_FRAME_SIZE");
     if (SYNC_CHUNK_SIZE == 0)
         @compileError("SYNC_CHUNK_SIZE must be positive");
-    if (SYNC_CHUNK_SIZE > std.math.maxInt(u32))
-        @compileError("SYNC_CHUNK_SIZE must fit the u32 data length prefix");
+    if (SYNC_CHUNK_SIZE > std.math.maxInt(u16))
+        @compileError("SYNC_CHUNK_SIZE must fit the uncompressed size field");
 }
 
 const MsgUnionInfo = @typeInfo(Msg).@"union";
@@ -356,6 +356,8 @@ pub const JobLogMsg = struct {
 /// Direction of a workspace sync.
 pub const SyncDirection = task.SyncDirection;
 
+pub const SyncCompression = task.SyncCompression;
+
 /// Workspace mode of a dispatched job.
 pub const WorkspaceMode = task.SyncMode;
 
@@ -371,6 +373,8 @@ pub const SyncBeginMsg = struct {
     mode: WorkspaceMode,
     /// Which way data flows for this transfer.
     direction: SyncDirection,
+    /// Compression requested for file data sent during this transfer.
+    compression: SyncCompression = .none,
     /// Exclude globs.
     exclude: ListView([]const u8),
     /// If present, filter a pull to paths matching these globs or their ancestors.
@@ -415,8 +419,10 @@ pub const FileChunkMsg = struct {
     job_id: u64,
     /// Workspace-relative path the chunk belongs to.
     path: []const u8,
-    /// Offset of `data` within the file.
+    /// Offset in the original file.
     offset: u64,
+    /// Number of bytes after decoding. Zero indicates raw data.
+    uncompressed_size: u16 = 0,
     /// Chunk payload, at most `SYNC_CHUNK_SIZE` bytes.
     data: []const u8,
 };
@@ -1077,6 +1083,7 @@ test "sync_begin" {
         .job_name = "build",
         .mode = .ephemeral,
         .direction = .pull,
+        .compression = .zlib,
         .exclude = .fromSlice(exclude),
         .include = .fromSlice(include),
     };
@@ -1087,6 +1094,7 @@ test "sync_begin" {
     try expect(msg.job_id == parsed.job_id);
     try expectEqual(msg.mode, parsed.mode);
     try expectEqual(msg.direction, parsed.direction);
+    try expectEqual(msg.compression, parsed.compression);
     try std.testing.expectEqualStrings(msg.task_id, parsed.task_id);
     try std.testing.expectEqualStrings(msg.job_name, parsed.job_name);
     try expectEqualListView(
@@ -1181,6 +1189,7 @@ test "file_chunk" {
     const parsed: FileChunkMsg = parsed_msg.file_chunk;
     try expect(msg.job_id == parsed.job_id);
     try expect(msg.offset == parsed.offset);
+    try expectEqual(msg.uncompressed_size, parsed.uncompressed_size);
     try std.testing.expectEqualStrings(msg.path, parsed.path);
     try expect(parsed.data.len == SYNC_CHUNK_SIZE);
     try std.testing.expectEqualSlices(u8, msg.data, parsed.data);

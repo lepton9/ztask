@@ -7,6 +7,7 @@ const frames = @import("frame.zig");
 const Link = @import("Link.zig");
 const Receiver = @import("Receiver.zig");
 const Sender = @import("Sender.zig");
+const compression = @import("compression.zig");
 
 pub const Transfer = @This();
 
@@ -383,6 +384,25 @@ pub fn receive(self: *Transfer, frame: frames.Frame) void {
         else => unreachable,
     }
     self.pumpReceive();
+}
+
+/// Decode a wire chunk and pass its original bytes to the receiving role.
+pub fn receiveWireChunk(self: *Transfer, msg: protocol.FileChunkMsg) void {
+    const recv = self.receiver() orelse return;
+    if (recv.failed) return;
+
+    var chunk: frames.Chunk = .{ .path = msg.path, .offset = msg.offset, .data = msg.data };
+    if (msg.uncompressed_size == 0) return self.receive(.{ .chunk = chunk });
+
+    var buffer: [protocol.SYNC_CHUNK_SIZE]u8 = undefined;
+    chunk.data = compression.decode(msg.data, &buffer, msg.uncompressed_size) catch {
+        recv.markFailed("invalid compressed chunk for '{s}' at offset {d}", .{
+            msg.path,
+            msg.offset,
+        });
+        return self.pumpReceive();
+    };
+    self.receive(.{ .chunk = chunk });
 }
 
 /// Queue a file request from the peer for the transfer's producer.

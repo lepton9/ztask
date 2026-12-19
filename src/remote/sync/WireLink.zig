@@ -8,6 +8,7 @@ const protocol = @import("../protocol.zig");
 const Connection = @import("../Connection.zig");
 const frames = @import("frame.zig");
 const Link = @import("Link.zig");
+const compression = @import("compression.zig");
 
 pub const WireLink = @This();
 
@@ -16,19 +17,31 @@ gpa: std.mem.Allocator,
 writer: *Connection.Writer,
 /// Routing id stamped onto every frame.
 id: u64,
+encoder: ?*compression.Encoder,
 
 /// Create and allocate a wire link over `writer`, stamping frames with `id`.
 pub fn init(
     gpa: std.mem.Allocator,
     writer: *Connection.Writer,
     id: u64,
+    encoding: protocol.SyncCompression,
 ) !*WireLink {
     const self = try gpa.create(WireLink);
-    self.* = .{ .gpa = gpa, .writer = writer, .id = id };
+    errdefer gpa.destroy(self);
+    self.* = .{
+        .gpa = gpa,
+        .writer = writer,
+        .id = id,
+        .encoder = switch (encoding) {
+            .none => null,
+            .zlib => try gpa.create(compression.Encoder),
+        },
+    };
     return self;
 }
 
 pub fn deinit(self: *WireLink) void {
+    if (self.encoder) |encoder| self.gpa.destroy(encoder);
     self.gpa.destroy(self);
 }
 
@@ -48,14 +61,21 @@ fn send(ptr: *anyopaque, frame: frames.Frame) Link.SendError!void {
 
     switch (frame) {
         .page => |p| try self.sendPage(p),
-        .chunk => |c| try self.enqueueChunk(try protocol.serialize(self.gpa, .{
-            .file_chunk = .{
+        .chunk => |c| {
+            var msg: protocol.FileChunkMsg = .{
                 .job_id = self.id,
                 .path = c.path,
                 .offset = c.offset,
                 .data = c.data,
-            },
-        })),
+            };
+            if (self.encoder) |encoder| {
+                if (encoder.encode(c.data)) |encoded| {
+                    msg.data = encoded;
+                    msg.uncompressed_size = @intCast(c.data.len);
+                }
+            }
+            try self.enqueueChunk(try protocol.serialize(self.gpa, .{ .file_chunk = msg }));
+        },
         .done => |d| try self.enqueue(try protocol.serialize(self.gpa, .{
             .file_done = .{
                 .job_id = self.id,
@@ -152,4 +172,29 @@ fn wake(ptr: *anyopaque) void {
 fn deinitFn(ptr: *anyopaque) void {
     const self: *WireLink = @ptrCast(@alignCast(ptr));
     self.deinit();
+}
+
+test "wire link sends compressed and raw chunks with original offsets" {
+    const gpa = std.testing.allocator;
+    var writer: Connection.Writer = .init(std.testing.io, gpa, undefined);
+    defer writer.deinit();
+    const wire = try WireLink.init(gpa, &writer, 1, .zlib);
+    defer wire.deinit();
+    const handle = wire.link();
+
+    const input: [1024]u8 = @splat('z');
+    try handle.send(handle.ptr, .{ .chunk = .{ .path = "file", .offset = 0, .data = &input } });
+    const encoded_frame = writer.send_queue.tryPop() orelse return error.MissingFrame;
+    defer gpa.free(encoded_frame);
+    const encoded = (try protocol.Msg.parse(encoded_frame)).file_chunk;
+    try std.testing.expectEqual(input.len, encoded.uncompressed_size);
+    try std.testing.expect(encoded.data.len < input.len);
+
+    try handle.send(handle.ptr, .{ .chunk = .{ .path = "file", .offset = input.len, .data = "tail" } });
+    const raw_frame = writer.send_queue.tryPop() orelse return error.MissingFrame;
+    defer gpa.free(raw_frame);
+    const raw = (try protocol.Msg.parse(raw_frame)).file_chunk;
+    try std.testing.expectEqual(input.len, raw.offset);
+    try std.testing.expectEqual(0, raw.uncompressed_size);
+    try std.testing.expectEqualStrings("tail", raw.data);
 }

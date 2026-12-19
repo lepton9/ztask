@@ -39,6 +39,7 @@ pub const ParseError = error{
     InvalidSyncRoot,
     InvalidSyncMode,
     InvalidSyncDirection,
+    InvalidSyncCompression,
     InvalidSyncExclude,
     InvalidArtifactName,
     InvalidArtifactPath,
@@ -62,7 +63,7 @@ const VALID_RUN_LOC_FIELDS = makeVoidSet(
     &[_][]const u8{ "type", "name", "addr" },
 );
 const VALID_SYNC_FIELDS = makeVoidSet(
-    &[_][]const u8{ "root", "mode", "direction", "exclude" },
+    &[_][]const u8{ "root", "mode", "direction", "compression", "exclude" },
 );
 const VALID_ARTIFACT_FIELDS = makeVoidSet(
     &[_][]const u8{ "name", "path", "when" },
@@ -600,6 +601,7 @@ fn parseSyncSpec(
 
     var mode: task.SyncMode = .ephemeral;
     var direction: task.SyncDirection = .push;
+    var compression: task.SyncCompression = .none;
     var exclude: []const []const u8 = &.{};
 
     const root = blk: {
@@ -647,6 +649,21 @@ fn parseSyncSpec(
         );
     }
 
+    if (map.get("compression")) |compression_val| {
+        const compression_cx = cx.at("compression");
+        const raw = try requireScalar(compression_cx, compression_val);
+        compression = blk: {
+            const trimmed = try parseStringField(raw);
+            break :blk std.meta.stringToEnum(task.SyncCompression, trimmed) orelse
+                error.InvalidSyncCompression;
+        } catch return compression_cx.failf(
+            ParseError.InvalidSyncCompression,
+            null,
+            "Invalid sync compression '{s}', expected 'none' or 'zlib'",
+            .{raw},
+        );
+    }
+
     if (map.get("exclude")) |exclude_val| {
         const exclude_cx = cx.at("exclude");
         const items = try requireList(exclude_cx, exclude_val);
@@ -676,7 +693,13 @@ fn parseSyncSpec(
         exclude = patterns;
     }
 
-    return .{ .root = root, .mode = mode, .direction = direction, .exclude = exclude };
+    return .{
+        .root = root,
+        .mode = mode,
+        .direction = direction,
+        .compression = compression,
+        .exclude = exclude,
+    };
 }
 
 /// Validate an artifact store name.
@@ -1758,6 +1781,7 @@ test "parse_sync" {
         \\   root: "src"
         \\   mode: persistent
         \\   direction: push
+        \\   compression: zlib
         \\   exclude:
         \\     - ".zig-cache"
         \\     - "node_modules"
@@ -1777,6 +1801,7 @@ test "parse_sync" {
     try expectEqualStrings("src", task_sync.root);
     try expectEqual(task.SyncMode.persistent, task_sync.mode);
     try expectEqual(task.SyncDirection.push, task_sync.direction);
+    try expectEqual(task.SyncCompression.zlib, task_sync.compression);
     try expect(task_sync.exclude.len == 2);
     try expectEqualStrings(".zig-cache", task_sync.exclude[0]);
     try expectEqualStrings("node_modules", task_sync.exclude[1]);
@@ -1786,6 +1811,7 @@ test "parse_sync" {
     try expectEqualStrings("out", job_sync.root);
     try expectEqual(task.SyncMode.ephemeral, job_sync.mode);
     try expectEqual(task.SyncDirection.pull, job_sync.direction);
+    try expectEqual(task.SyncCompression.none, job_sync.compression);
     try expect(job_sync.exclude.len == 1);
     try expectEqualStrings("*.o", job_sync.exclude[0]);
 }
@@ -1881,6 +1907,13 @@ test "parse_sync_invalid" {
         \\   direction: sideways
     ;
     try expectError(ParseError.InvalidSyncDirection, parseTaskBuffer(io, gpa, bad_direction));
+
+    const bad_compression =
+        \\ name: test
+        \\ sync:
+        \\   compression: bogus
+    ;
+    try expectError(ParseError.InvalidSyncCompression, parseTaskBuffer(io, gpa, bad_compression));
 
     const unknown_field =
         \\ name: test
