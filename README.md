@@ -191,6 +191,16 @@ You can change the IP address and port that the remote runner connects to:
 ztask runner --name runner1 --address 127.0.0.1 --port 5555
 ```
 
+Add `--compress` to reduce network traffic from workspace sync, artifact
+pulls, and large job log chunks.
+
+```bash
+ztask runner --name runner1 --compress
+```
+
+`--compress` and `--compress zlib` both enable zlib. Compression defaults to
+off. Use `--compress none` to disable it explicitly.
+
 ### Workspace sync
 
 Remote jobs can sync a directory between the manager and the runner over the 
@@ -204,6 +214,7 @@ sync:
   root: .            # manager-side directory, relative to the task cwd
   mode: persistent   # ephemeral (default) | persistent | none
   direction: push    # push (default) | pull | both
+  compression: true  # omit to use the runner default
   exclude:           # workspace-relative glob patterns to skip
     - .zig-cache
     - node_modules
@@ -230,6 +241,10 @@ Directions:
   `root` directory. A failed run is never pulled. Collection never deletes: 
   unrelated files already in `root` survive.
 - `both`: push before the run, pull after it.
+
+Set `compression: true` (or `zlib`) to compress workspace file data on push
+and pull. Set `compression: false` (or `none`) to disable it for that
+workspace. Omit the field to use the runner's default.
 
 Glob rules: patterns are `/`-separated and relative to `root`. `*`
 matches within a single path segment, `**` crosses segments
