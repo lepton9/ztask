@@ -1,6 +1,7 @@
 //! Filesystem primitives of workspace transfers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("../protocol.zig");
 const workspace = @import("../workspace.zig");
 const paths = @import("../../paths.zig");
@@ -164,9 +165,17 @@ pub const Directory = struct {
         const full = try self.resolve(rel_path);
         defer self.gpa.free(full);
         const ns: i96 = @as(i96, mtime_ms) * std.time.ns_per_ms;
-        try std.Io.Dir.cwd().setTimestamps(self.io, full, .{
-            .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(ns) },
-        });
+        const mtime: std.Io.File.SetTimestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(ns) };
+        const cwd = std.Io.Dir.cwd();
+
+        if (builtin.os.tag == .windows) {
+            // TODO: Zig 0.17.1 only implements timestamp updates via a file handle on Windows.
+            const file = try cwd.openFile(self.io, full, .{ .mode = .write_only });
+            defer file.close(self.io);
+            return file.setTimestamps(self.io, .{ .modify_timestamp = mtime });
+        }
+
+        try cwd.setTimestamps(self.io, full, .{ .modify_timestamp = mtime });
     }
 
     /// Clear local entries that would block creating a file at `rel_path`.
@@ -458,9 +467,12 @@ test "directory_read_write_roundtrip" {
         try file.finish(0o755);
     }
 
+    const mtime_ms: i64 = 1_700_000_000_123;
+    try dir.setMtime("a/b.txt", mtime_ms);
     {
         var opened = try dir.openRead("a/b.txt");
         defer opened.deinit();
+        try std.testing.expectEqual(mtime_ms, opened.stat.mtime_ms);
         try expect(opened.stat.size == 11);
 
         const all = try opened.readAll();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const parse = @import("parse.zig");
 const manager = @import("taskmanager.zig");
 const data = @import("data.zig");
@@ -1127,7 +1128,8 @@ test "remote_job_uses_empty_workspace" {
     defer conn.deinit();
 
     const job_id: u64 = 5;
-    const steps = [_]task_types.Step{.{ .command = .{ .value = "pwd" } }};
+    const print_cwd = if (builtin.os.tag == .windows) "cmd /c cd" else "pwd";
+    const steps = [_]task_types.Step{.{ .command = .{ .value = print_cwd } }};
     try conn.send(.{ .run_job = .{
         .job_id = job_id,
         .task_id = "empty-ws",
