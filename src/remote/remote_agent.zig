@@ -6,6 +6,7 @@ const protocol = @import("protocol.zig");
 const Connection = @import("Connection.zig");
 const workspace = @import("workspace.zig");
 const sync = @import("sync.zig");
+const LogEncoder = @import("compression.zig").Encoder(protocol.MAX_JOB_LOG_DATA_SIZE);
 
 const Queue = @import("../types/queue.zig").Queue;
 const MutexQueue = @import("../types/queue.zig").MutexQueue;
@@ -18,6 +19,20 @@ const LogQueue = localrunner.LogQueue;
 const log = std.log.scoped(.agent);
 
 const HEARTBEAT_FREQ_S = 10;
+const MIN_COMPRESSED_LOG_SIZE = 256;
+const REGISTRATION_TIMEOUT_MS = 10_000;
+
+/// Settings accepted by the manager for the current connection.
+const RegisteredConnection = struct {
+    compression: protocol.SyncCompression,
+};
+
+const Registration = union(enum) {
+    disconnected,
+    /// Registration start time on the awake clock.
+    pending: std.Io.Timestamp,
+    registered: RegisteredConnection,
+};
 
 /// A dispatched job owned by the agent.
 const JobEntry = struct {
@@ -45,6 +60,12 @@ pub const RemoteAgent = struct {
     output: *std.Io.Writer,
     running: std.atomic.Value(bool) = .init(false),
     hostname: []const u8,
+    /// Connection default to request. Set before connecting.
+    requested_compression: protocol.SyncCompression = .none,
+    /// The registration state.
+    registration: Registration = .disconnected,
+    /// Encoder for job logs.
+    log_encoder: ?*LogEncoder = null,
 
     pool: runnerpool.RunnerPool,
     result_queue: std.Io.Queue(Result),
@@ -172,6 +193,7 @@ pub const RemoteAgent = struct {
         while (self.incoming_frames.pop()) |msg| msg.deinit();
         self.incoming_frames.deinit(self.gpa);
         self.gpa.free(self.hostname);
+        if (self.log_encoder) |encoder| self.gpa.destroy(encoder);
         self.gpa.destroy(self);
     }
 
@@ -187,6 +209,8 @@ pub const RemoteAgent = struct {
                 log.warn("Failed to send heartbeat: {s}", .{@errorName(err)});
             self.listen() catch |err|
                 log.err("Failed to handle remote message: {s}", .{@errorName(err)});
+            self.expireRegistration();
+            if (self.registration != .registered) continue;
             self.tryRunNext();
             self.handleLogs() catch |err|
                 log.err("Failed to handle job log event: {s}", .{@errorName(err)});
@@ -213,18 +237,18 @@ pub const RemoteAgent = struct {
     pub fn connect(self: *RemoteAgent, addr: std.Io.net.IpAddress) !void {
         self.stopWorkers();
         try self.connection.connect(addr);
+        errdefer self.connection.close();
         self.resetJobState();
-        self.workers = Connection.Workers.start(
+        self.workers = try Connection.Workers.start(
             self.io,
             self.gpa,
             &self.connection,
             .{ .ptr = self, .push = pushFrame, .malformed = noteMalformed },
             .{ .ptr = self, .callback = workerExited },
             .{ .ptr = self, .callback = frameSent },
-        ) catch |err| {
-            self.connection.close();
-            return err;
-        };
+        );
+        errdefer self.stopWorkers();
+        self.registration = .{ .pending = .now(self.io, .awake) };
         try self.register();
     }
 
@@ -339,6 +363,7 @@ pub const RemoteAgent = struct {
             workers.deinit(self.gpa);
             self.workers = null;
         }
+        self.registration = .disconnected;
     }
 
     /// Stop and close the connection once a connection worker exited.
@@ -351,9 +376,43 @@ pub const RemoteAgent = struct {
         self.connection.close();
     }
 
+    fn expireRegistration(self: *RemoteAgent) void {
+        const pending = switch (self.registration) {
+            .pending => |p| p,
+            else => return,
+        };
+        const elapsed_ms = pending.untilNow(self.io, .awake).toMilliseconds();
+        if (elapsed_ms < REGISTRATION_TIMEOUT_MS) return;
+        log.warn("Timed out waiting for the manager to acknowledge registration", .{});
+        self.abortRegistration();
+    }
+
+    fn abortRegistration(self: *RemoteAgent) void {
+        self.stopWorkers();
+        self.connection.close();
+        self.resetJobState();
+    }
+
     /// Handle the parsed message.
     fn handleMessage(self: *RemoteAgent, msg: protocol.Msg) !void {
+        if (self.registration != .registered and msg != .register_ack and msg != .error_msg) {
+            self.abortRegistration();
+            return error.RegistrationRequired;
+        }
         switch (msg) {
+            .register_ack => |m| {
+                if (self.registration != .pending or
+                    (m.compression != .none and m.compression != self.requested_compression))
+                {
+                    self.abortRegistration();
+                    return error.InvalidRegistrationAck;
+                }
+                if (m.compression == .zlib and self.log_encoder == null) {
+                    self.log_encoder = self.gpa.create(LogEncoder) catch null;
+                }
+                self.registration = .{ .registered = .{ .compression = m.compression } };
+                self.writeStatus("Connected as {s}\n", .{self.hostname});
+            },
             .run_job => |m| self.queueJob(m) catch |err| switch (err) {
                 error.JobRunning => log.warn(
                     "Ignoring duplicate dispatch for job {x}",
@@ -911,15 +970,16 @@ pub const RemoteAgent = struct {
         const reg = protocol.RegisterMsg{
             .version = protocol.VERSION,
             .hostname = self.hostname,
+            .compression = self.requested_compression,
         };
         const payload = try protocol.serialize(self.gpa, .{ .register = reg });
-        self.sendMessageOwned(payload);
-        self.writeStatus("Connected as {s}\n", .{reg.hostname});
+        errdefer self.gpa.free(payload);
+        try self.workers.?.outbox.enqueueOwned(payload);
     }
 
     /// Send a heartbeat packet
     fn heartbeat(self: *RemoteAgent) !void {
-        if (!self.shouldSendHeartbeat()) return;
+        if (self.registration != .registered or !self.shouldSendHeartbeat()) return;
         self.connection.setLastAccessed();
         var buf: [1]u8 = .{@backingInt(protocol.Msg.heartbeat)};
         self.sendMessage(&buf);
@@ -1012,19 +1072,29 @@ pub const RemoteAgent = struct {
 
     /// Handle the job log events in the queue
     fn handleLogs(self: *RemoteAgent) !void {
-        while (self.log_queue.pop()) |event| {
+        while (self.registration == .registered) {
+            const event = self.log_queue.pop() orelse return;
             defer event.deinit(self.gpa);
             switch (event) {
                 .job_output => |e| {
-                    const msg: protocol.JobLogMsg = .{
-                        .job_id = e.job_id,
-                        .data = e.data,
-                        .step = e.step,
-                    };
-                    const payload = try protocol.serialize(self.gpa, .{
-                        .job_log = msg,
-                    });
-                    self.sendMessageOwned(payload);
+                    var remaining: []const u8 = e.data;
+                    while (remaining.len != 0 and self.registration == .registered) {
+                        const len = @min(remaining.len, protocol.MAX_JOB_LOG_DATA_SIZE);
+                        const encoder = if (self.registration.registered.compression == .zlib and len >= MIN_COMPRESSED_LOG_SIZE)
+                            self.log_encoder
+                        else
+                            null;
+                        const log_data = LogEncoder.encode(encoder, remaining[0..len]);
+                        const msg: protocol.JobLogMsg = .{
+                            .job_id = e.job_id,
+                            .step = e.step,
+                            .data = log_data.data,
+                            .uncompressed_size = log_data.uncompressed_size,
+                        };
+                        const payload = try protocol.serialize(self.gpa, .{ .job_log = msg });
+                        self.sendMessageOwned(payload);
+                        remaining = remaining[len..];
+                    }
                 },
                 // Lifecycle events are sent elsewhere so here we ignore
                 .job_started, .job_finished => {},

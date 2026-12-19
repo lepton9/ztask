@@ -8,7 +8,7 @@ const protocol = @import("../protocol.zig");
 const Connection = @import("../Connection.zig");
 const frames = @import("frame.zig");
 const Link = @import("Link.zig");
-const compression = @import("compression.zig");
+const ChunkEncoder = @import("../compression.zig").Encoder(protocol.SYNC_CHUNK_SIZE);
 
 pub const WireLink = @This();
 
@@ -17,7 +17,7 @@ gpa: std.mem.Allocator,
 writer: *Connection.Writer,
 /// Routing id stamped onto every frame.
 id: u64,
-encoder: ?*compression.Encoder,
+encoder: ?*ChunkEncoder,
 
 /// Create and allocate a wire link over `writer`, stamping frames with `id`.
 pub fn init(
@@ -34,7 +34,7 @@ pub fn init(
         .id = id,
         .encoder = switch (encoding) {
             .none => null,
-            .zlib => try gpa.create(compression.Encoder),
+            .zlib => try gpa.create(ChunkEncoder),
         },
     };
     return self;
@@ -62,18 +62,14 @@ fn send(ptr: *anyopaque, frame: frames.Frame) Link.SendError!void {
     switch (frame) {
         .page => |p| try self.sendPage(p),
         .chunk => |c| {
-            var msg: protocol.FileChunkMsg = .{
+            const payload = ChunkEncoder.encode(self.encoder, c.data);
+            const msg: protocol.FileChunkMsg = .{
                 .job_id = self.id,
                 .path = c.path,
                 .offset = c.offset,
-                .data = c.data,
+                .data = payload.data,
+                .uncompressed_size = payload.uncompressed_size,
             };
-            if (self.encoder) |encoder| {
-                if (encoder.encode(c.data)) |encoded| {
-                    msg.data = encoded;
-                    msg.uncompressed_size = @intCast(c.data.len);
-                }
-            }
             try self.enqueueChunk(try protocol.serialize(self.gpa, .{ .file_chunk = msg }));
         },
         .done => |d| try self.enqueue(try protocol.serialize(self.gpa, .{

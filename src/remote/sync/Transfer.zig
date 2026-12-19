@@ -7,7 +7,7 @@ const frames = @import("frame.zig");
 const Link = @import("Link.zig");
 const Receiver = @import("Receiver.zig");
 const Sender = @import("Sender.zig");
-const compression = @import("compression.zig");
+const compression = @import("../compression.zig");
 
 pub const Transfer = @This();
 

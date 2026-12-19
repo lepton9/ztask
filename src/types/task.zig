@@ -478,7 +478,7 @@ pub const SyncDirection = enum(u8) {
     both = 3,
 };
 
-/// Compression of workspace file data in transit.
+/// Compression of bulk data in transit between manager and runner.
 pub const SyncCompression = enum(u8) {
     none = 0,
     zlib = 1,
@@ -493,8 +493,8 @@ pub const SyncSpec = struct {
     mode: SyncMode = .ephemeral,
     /// Which way data flows for this transfer.
     direction: SyncDirection = .push,
-    /// Compression method used for transferring the file chunks.
-    compression: SyncCompression = .none,
+    /// Override the runner connection's compression default.
+    compression: ?SyncCompression = null,
     /// Glob patterns (`/`-separated, workspace-relative) excluded
     /// from the transfer.
     exclude: []const []const u8 = &.{},

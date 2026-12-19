@@ -1,6 +1,7 @@
 const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
 const protocol = @import("protocol.zig");
+const compression = @import("compression.zig");
 const sync = @import("sync.zig");
 pub const ArtifactWorkspace = sync.fs.Workspace;
 const data = @import("../data.zig");
@@ -212,7 +213,7 @@ fn syncProducerDoneHook(ptr: *anyopaque, t: *sync.Transfer) void {
 /// Kind of a tracked transfer leg.
 pub const LegKind = enum { workspace, artifacts };
 
-/// Immutable fields of a transfer's sync events.
+/// Metadata of a tracked transfer.
 const SyncLabel = struct {
     gpa: std.mem.Allocator,
     manager: *RemoteManager,
@@ -221,6 +222,7 @@ const SyncLabel = struct {
     task_id: []u8,
     mode: SyncMode,
     direction: SyncDirection,
+    compression: protocol.SyncCompression,
     /// Kind of the leg the label belongs to.
     leg: LegKind,
 
@@ -350,15 +352,11 @@ pub const RemoteEvent = union(enum) {
 
 pub const AgentHandle = struct {
     name: ?[]const u8 = null,
+    compression: protocol.SyncCompression = .none,
     connection: Connection,
     /// The reader and writer workers of the connection.
     workers: *Connection.Workers,
     last_heartbeat: i64,
-
-    fn setName(self: *AgentHandle, gpa: std.mem.Allocator, name: []const u8) !void {
-        if (self.name) |n| gpa.free(n);
-        self.name = try gpa.dupe(u8, name);
-    }
 
     /// The socket handle of the agent connection.
     fn fd(self: *const AgentHandle) std.Io.net.Socket.Handle {
@@ -773,26 +771,7 @@ pub const RemoteManager = struct {
         msg: protocol.Msg,
     ) !void {
         switch (msg) {
-            .register => |m| {
-                if (m.version != protocol.VERSION) {
-                    self.rejectAgent(
-                        agent,
-                        .VersionMismatch,
-                        "Protocol version mismatch",
-                    );
-                    return;
-                }
-                if (self.isNameTaken(agent, m.hostname)) {
-                    self.rejectAgent(
-                        agent,
-                        .NameTaken,
-                        "Agent name already taken",
-                    );
-                    return;
-                }
-                try agent.setName(self.gpa, m.hostname);
-                try self.emitEvent(.agent_changed);
-            },
+            .register => |m| try self.handleAgentRegister(agent, m),
             .heartbeat => agent.last_heartbeat = std.Io.Timestamp.now(self.io, .real).toSeconds(),
             .job_start => |m| {
                 const req = self.dispatched_jobs.getPtr(m.job_id) orelse return;
@@ -803,17 +782,7 @@ pub const RemoteManager = struct {
                     .timestamp_ms = m.timestamp,
                 } });
             },
-            .job_log => |m| {
-                const req = self.dispatched_jobs.getPtr(m.job_id) orelse return;
-                const task_id = try self.gpa.dupe(u8, req.task_id);
-                const log_data = try self.gpa.dupe(u8, m.data);
-                try self.emitEvent(.{ .job_output = .{
-                    .task_id = task_id,
-                    .dispatch_id = m.job_id,
-                    .step = m.step,
-                    .data = log_data,
-                } });
-            },
+            .job_log => |m| try self.handleJobLog(agent, m),
             .job_finish => |m| try self.handleJobFinish(agent, m),
             .sync_ack => |m| self.handleSyncAck(agent, m),
             .file_req => |m| self.handleFileReq(agent, m),
@@ -827,6 +796,77 @@ pub const RemoteManager = struct {
             },
             else => {},
         }
+    }
+
+    fn handleAgentRegister(self: *RemoteManager, agent: *AgentHandle, msg: protocol.RegisterMsg) !void {
+        if (agent.name != null) return;
+        if (msg.version != protocol.VERSION) {
+            self.rejectAgent(agent, .VersionMismatch, "Protocol version mismatch");
+            return;
+        }
+        if (self.isNameTaken(agent, msg.hostname)) {
+            self.rejectAgent(agent, .NameTaken, "Agent name already taken");
+            return;
+        }
+        {
+            const name = try self.gpa.dupe(u8, msg.hostname);
+            errdefer self.gpa.free(name);
+            const ack = try protocol.serialize(self.gpa, .{
+                .register_ack = .{ .compression = msg.compression },
+            });
+            errdefer self.gpa.free(ack);
+            try self.sendMessageOwned(agent, ack);
+            agent.compression = msg.compression;
+            agent.name = name;
+        }
+        try self.emitEvent(.agent_changed);
+    }
+
+    fn handleJobLog(self: *RemoteManager, agent: *AgentHandle, msg: protocol.JobLogMsg) !void {
+        const req = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
+        if (!req.sentOver(agent.fd())) return;
+
+        const event: RemoteEvent = blk: {
+            const log_data = self.decodeJobLog(
+                agent.compression,
+                msg,
+            ) catch |err| switch (err) {
+                error.InvalidCompressedPayload => {
+                    log.warn(
+                        "Discarding remote agent with invalid compressed log for job {x}",
+                        .{msg.job_id},
+                    );
+                    self.removeAgentByFd(agent.fd());
+                    return;
+                },
+                error.OutOfMemory => return err,
+            };
+            errdefer self.gpa.free(log_data);
+            break :blk .{ .job_output = .{
+                .task_id = try self.gpa.dupe(u8, req.task_id),
+                .dispatch_id = msg.job_id,
+                .step = msg.step,
+                .data = log_data,
+            } };
+        };
+        try self.emitEvent(event);
+    }
+
+    fn decodeJobLog(
+        self: *RemoteManager,
+        codec: protocol.SyncCompression,
+        msg: protocol.JobLogMsg,
+    ) error{ InvalidCompressedPayload, OutOfMemory }![]u8 {
+        const size = msg.uncompressed_size;
+        if (size == 0) return self.gpa.dupe(u8, msg.data); // Uncompressed
+
+        if (codec != .zlib or size > protocol.MAX_JOB_LOG_DATA_SIZE or
+            msg.data.len >= size) return error.InvalidCompressedPayload;
+
+        const buffer = try self.gpa.alloc(u8, size);
+        errdefer self.gpa.free(buffer);
+        _ = try compression.decode(msg.data, buffer, size);
+        return buffer;
     }
 
     fn handleJobFinish(
@@ -1256,7 +1296,7 @@ pub const RemoteManager = struct {
         const spec = entry.sync orelse return error.NoSyncSpec;
         const roles = try self.workspaceRoles(entry, direction);
         const serve: sync.Transfer.Serve = if (spec.mode == .persistent) .requests else .stream;
-        return self.trackTransfer(agent, entry, .workspace, direction, spec.mode, roles, serve, spec.compression);
+        return self.trackTransfer(agent, entry, .workspace, direction, spec.mode, roles, serve, spec.compression orelse agent.compression);
     }
 
     /// Create and track a transfer leg of a dispatch.
@@ -1269,7 +1309,7 @@ pub const RemoteManager = struct {
         mode: SyncMode,
         roles_in: sync.Transfer.Roles,
         serve: sync.Transfer.Serve,
-        compression: protocol.SyncCompression,
+        codec: protocol.SyncCompression,
     ) !*sync.Transfer {
         std.debug.assert(direction != .both);
         const job_id = entry.dispatch_id;
@@ -1289,7 +1329,7 @@ pub const RemoteManager = struct {
                 self.gpa,
                 &agent.workers.outbox,
                 job_id,
-                if (roles.sender != null) compression else .none,
+                if (roles.sender != null) codec else .none,
             );
             errdefer wire_link.deinit();
 
@@ -1301,6 +1341,7 @@ pub const RemoteManager = struct {
                 .task_id = try self.gpa.dupe(u8, entry.task_id),
                 .mode = mode,
                 .direction = direction,
+                .compression = codec,
                 .leg = leg,
                 .agent_fd = agent.fd(),
             };
@@ -1378,7 +1419,6 @@ pub const RemoteManager = struct {
             spec.mode,
             spec.exclude,
             null,
-            spec.compression,
         );
     }
 
@@ -1391,16 +1431,16 @@ pub const RemoteManager = struct {
         mode: SyncMode,
         exclude: []const []const u8,
         include: ?[]const []const u8,
-        compression: protocol.SyncCompression,
     ) !void {
         const job_id = entry.dispatch_id;
+        const label = syncLabel(self.syncs.get(job_id).?);
 
         self.emitSyncEvent(
             entry.task_id,
             job_id,
             mode,
             direction,
-            syncLabel(self.syncs.get(job_id).?).leg,
+            label.leg,
             .started,
             0,
             0,
@@ -1420,7 +1460,7 @@ pub const RemoteManager = struct {
             .job_name = entry.job_name,
             .mode = mode,
             .direction = direction,
-            .compression = compression,
+            .compression = label.compression,
             .exclude = .fromSlice(exclude),
             .include = if (include) |patterns| .fromSlice(patterns) else null,
         } });
@@ -1508,8 +1548,8 @@ pub const RemoteManager = struct {
 
         const mode: SyncMode = if (entry.sync) |spec| spec.mode else .none;
         const roles = try self.artifactRoles(entry, pull.store);
-        _ = try self.trackTransfer(agent, entry, .artifacts, .pull, mode, roles, .requests, .none);
-        try self.announceTransfer(agent, entry, .pull, mode, &.{}, include.items, .none);
+        _ = try self.trackTransfer(agent, entry, .artifacts, .pull, mode, roles, .requests, agent.compression);
+        try self.announceTransfer(agent, entry, .pull, mode, &.{}, include.items);
     }
 
     /// Returns the transfer roles for receiving artifacts for a job.

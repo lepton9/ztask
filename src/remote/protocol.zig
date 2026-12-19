@@ -13,6 +13,9 @@ pub const VERSION: u16 = 4;
 /// length header.
 pub const MAX_FRAME_SIZE: usize = 65535;
 
+/// Maximum original or encoded log data in one message.
+pub const MAX_JOB_LOG_DATA_SIZE: usize = MAX_FRAME_SIZE - 1 - minSerializedLen(JobLogMsg);
+
 /// Wire size of a `file_chunk` message excluding the path and chunk
 /// payload. The message tag count as the +1.
 const FILE_CHUNK_FIXED_SIZE: usize = 1 + minSerializedLen(FileChunkMsg);
@@ -73,6 +76,8 @@ comptime {
         @compileError("SYNC_CHUNK_SIZE must be positive");
     if (SYNC_CHUNK_SIZE > std.math.maxInt(u16))
         @compileError("SYNC_CHUNK_SIZE must fit the uncompressed size field");
+    if (MAX_JOB_LOG_DATA_SIZE > std.math.maxInt(u16))
+        @compileError("MAX_JOB_LOG_DATA_SIZE must fit the uncompressed size field");
 }
 
 const MsgUnionInfo = @typeInfo(Msg).@"union";
@@ -103,6 +108,7 @@ pub fn serialize(gpa: std.mem.Allocator, msg: Msg) error{OutOfMemory}![]u8 {
 /// A protocol message.
 pub const Msg = union(enum) {
     register: RegisterMsg,
+    register_ack: RegisterAckMsg,
     heartbeat: void,
     job_start: JobStartMsg,
     job_log: JobLogMsg,
@@ -282,6 +288,12 @@ fn serializedLen(comptime T: type, value: T) usize {
 pub const RegisterMsg = struct {
     version: u16,
     hostname: []const u8,
+    compression: SyncCompression = .none,
+};
+
+/// Confirm registration and the default compression for this connection.
+pub const RegisterAckMsg = struct {
+    compression: SyncCompression = .none,
 };
 
 pub const RunJobMsg = struct {
@@ -350,6 +362,8 @@ pub const JobEndMsg = struct {
 pub const JobLogMsg = struct {
     job_id: u64,
     step: u32,
+    /// Original byte count for data. Zero indicates raw data.
+    uncompressed_size: u16 = 0,
     data: []const u8,
 };
 
@@ -922,12 +936,13 @@ test "union_round_trip" {
 
 test "register" {
     const gpa = std.testing.allocator;
-    const msg: RegisterMsg = .{ .version = VERSION, .hostname = "test" };
+    const msg: RegisterMsg = .{ .version = VERSION, .hostname = "test", .compression = .zlib };
     const serialized = try serialize(gpa, .{ .register = msg });
     defer gpa.free(serialized);
     const parsed_msg = try Msg.parse(serialized);
     const parsed: RegisterMsg = parsed_msg.register;
     try std.testing.expect(std.mem.eql(u8, msg.hostname, parsed.hostname));
+    try expectEqual(msg.compression, parsed.compression);
 }
 
 test "job_start" {
@@ -1330,7 +1345,7 @@ test "invalid_message_type" {
 test "serialized_len_exact" {
     const gpa = std.testing.allocator;
     const s: JobLogMsg = .{ .job_id = 123, .step = 2, .data = "hello" };
-    try expect(serializedLen(JobLogMsg, s) == @sizeOf(u64) + 2 * @sizeOf(u32) + s.data.len);
+    try expect(serializedLen(JobLogMsg, s) == @sizeOf(u64) + 2 * @sizeOf(u32) + @sizeOf(u16) + s.data.len);
 
     const out = try serializeAlloc(JobLogMsg, gpa, s);
     defer gpa.free(out);

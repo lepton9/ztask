@@ -601,7 +601,7 @@ fn parseSyncSpec(
 
     var mode: task.SyncMode = .ephemeral;
     var direction: task.SyncDirection = .push;
-    var compression: task.SyncCompression = .none;
+    var compression: ?task.SyncCompression = null;
     var exclude: []const []const u8 = &.{};
 
     const root = blk: {
@@ -1811,7 +1811,7 @@ test "parse_sync" {
     try expectEqualStrings("out", job_sync.root);
     try expectEqual(task.SyncMode.ephemeral, job_sync.mode);
     try expectEqual(task.SyncDirection.pull, job_sync.direction);
-    try expectEqual(task.SyncCompression.none, job_sync.compression);
+    try expectEqual(null, job_sync.compression);
     try expect(job_sync.exclude.len == 1);
     try expectEqualStrings("*.o", job_sync.exclude[0]);
 }

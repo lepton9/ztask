@@ -17,6 +17,7 @@ const TestEnv = testutil.TestEnv;
 const TaskManager = manager.TaskManager;
 
 const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
@@ -1171,6 +1172,47 @@ test "remote_job_uses_empty_workspace" {
     try conn.expectJobFinish(bad_id, false);
 }
 
+test "negotiated log compression preserves payloads across the frame limit" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const gpa = env.gpa;
+    const fx = try testutil.AgentServer.start(&env, .{ .compression = .zlib });
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+    conn.read_timeout = idle_timeout;
+
+    const limit = protocol.MAX_JOB_LOG_DATA_SIZE;
+    const output = try gpa.alloc(u8, limit + 4);
+    {
+        errdefer gpa.free(output);
+        @memset(output[0..limit], 'x');
+        @memcpy(output[limit..], "tail");
+        try fx.agent.log_queue.append(gpa, .{ .job_output = .{
+            .job_id = 1,
+            .step = 2,
+            .data = output,
+        } });
+    }
+
+    const encoded = try conn.readMsg(.job_log);
+    defer encoded.deinit();
+    const head = encoded.msg.job_log;
+    try expect(head.job_id == 1 and head.step == 2);
+    try expectEqual(limit, head.uncompressed_size);
+    const decoded = try gpa.alloc(u8, limit);
+    defer gpa.free(decoded);
+    _ = try @import("remote/compression.zig").decode(head.data, decoded, head.uncompressed_size);
+    try expect(std.mem.allEqual(u8, decoded, 'x'));
+
+    const raw = try conn.readMsg(.job_log);
+    defer raw.deinit();
+    const tail = raw.msg.job_log;
+    try expect(tail.job_id == 1 and tail.step == 2);
+    try expectEqual(0, tail.uncompressed_size);
+    try expectEqualStrings("tail", tail.data);
+}
+
 test "remote_dispatch_survives_task_unload" {
     var env: TestEnv = try .init();
     defer env.deinit();
@@ -1544,6 +1586,7 @@ test "remote_sync_both_compresses_push_and_pull" {
     var output: std.Io.Writer.Discarding = .init(&.{});
     var agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
     defer agent.deinit();
+    agent.requested_compression = .zlib;
     try agent.connect(remote.getAddress().?);
     var agent_thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
 
@@ -1560,7 +1603,7 @@ test "remote_sync_both_compresses_push_and_pull" {
         "build",
         agent_spec,
         &steps,
-        .{ .root = root, .mode = .ephemeral, .direction = .both, .compression = .zlib },
+        .{ .root = root, .mode = .ephemeral, .direction = .both },
         null,
     );
 
@@ -2600,7 +2643,10 @@ test "remote workspace sync phases keep dependent jobs waiting for the pull" {
     const conn = try testutil.AgentConn.connect(io, gpa, tm.remote_manager.getAddress().?);
     defer conn.deinit();
     conn.read_timeout = idle_timeout;
-    try conn.send(.{ .register = .{ .version = protocol.VERSION, .hostname = "runner1" } });
+    try conn.send(.{ .register = .{ .version = protocol.VERSION, .hostname = "runner1", .compression = .zlib } });
+    const ack = try conn.expectNextMsg(.register_ack);
+    defer ack.deinit();
+    try expectEqual(protocol.SyncCompression.zlib, ack.msg.register_ack.compression);
     try testutil.waitAgentRegistered(io, tm.remote_manager);
 
     const source = try std.fmt.allocPrint(gpa,
@@ -2630,6 +2676,7 @@ test "remote workspace sync phases keep dependent jobs waiting for the pull" {
     defer push.deinit();
     const dispatch_id = push.msg.sync_begin.job_id;
     try expect(push.msg.sync_begin.direction == .push);
+    try expectEqual(protocol.SyncCompression.zlib, push.msg.sync_begin.compression);
     const manifest = try conn.readMsg(.manifest);
     defer manifest.deinit();
     try expect(manifest.msg.manifest.total_entries == 0);
@@ -2667,6 +2714,7 @@ test "remote workspace sync phases keep dependent jobs waiting for the pull" {
     try conn.send(.{ .job_finish = .{ .job_id = dispatch_id, .timestamp = 2, .success = true } });
     const pull = try conn.readMsg(.sync_begin);
     defer pull.deinit();
+    try expectEqual(protocol.SyncCompression.zlib, pull.msg.sync_begin.compression);
     try expect(pull.msg.sync_begin.direction == .pull);
     try check.phase(tm, &arena, task_id, .finalizing);
     try expect((try tm.getStatus()).active_tasks == 1);
@@ -2711,7 +2759,8 @@ test "retrigger refreshes a finalizing task list entry" {
     const conn = try testutil.AgentConn.connect(io, gpa, tm.remote_manager.getAddress().?);
     defer conn.deinit();
     conn.read_timeout = idle_timeout;
-    try conn.send(.{ .register = .{ .version = protocol.VERSION, .hostname = "runner1" } });
+    try conn.send(.{ .register = .{ .version = protocol.VERSION, .hostname = "runner1", .compression = .zlib } });
+    (try conn.expectNextMsg(.register_ack)).deinit();
     try testutil.waitAgentRegistered(io, tm.remote_manager);
 
     const source = try std.fmt.allocPrint(gpa,
@@ -2726,6 +2775,7 @@ test "retrigger refreshes a finalizing task list entry" {
         \\    sync:
         \\      root: work
         \\      direction: pull
+        \\      compression: none
         \\    steps: []
     , .{env.path});
     defer gpa.free(source);
@@ -2750,6 +2800,7 @@ test "retrigger refreshes a finalizing task list entry" {
     try conn.send(.{ .job_finish = .{ .job_id = dispatch_id, .timestamp = 1, .success = true } });
     const pull = try conn.readMsg(.sync_begin);
     defer pull.deinit();
+    try expectEqual(protocol.SyncCompression.none, pull.msg.sync_begin.compression);
     try expect(pull.msg.sync_begin.direction == .pull);
 
     // Leave the pull open and consume the task-list invalidation for finalizing.
@@ -2779,7 +2830,8 @@ test "remote artifacts publish with and without workspace sync" {
     const gpa = env.gpa;
     const cwd = std.Io.Dir.cwd();
 
-    const seed = try env.createTaskFile("seed.txt", "artifact body");
+    const content: [4096]u8 = @splat('r');
+    const seed = try env.createTaskFile("seed.txt", &content);
     defer gpa.free(seed);
     const sync_root = try std.fs.path.join(gpa, &.{ env.path, "sync-root" });
     defer gpa.free(sync_root);
@@ -2792,6 +2844,7 @@ test "remote artifacts publish with and without workspace sync" {
     var output: std.Io.Writer.Discarding = .init(&.{});
     const agent = try remote_agent.RemoteAgent.init(io, gpa, "runner1", 5, &output.writer, env.data_dir);
     defer agent.deinit();
+    agent.requested_compression = .zlib;
     try agent.connect(task_manager.remote_manager.getAddress().?);
     const thread = try std.Thread.spawn(.{}, remote_agent.RemoteAgent.run, .{agent});
     defer {
@@ -2871,12 +2924,12 @@ test "remote artifacts publish with and without workspace sync" {
         }
         for (records, expected_names) |record, name| {
             try expectEqualStrings(name, record.name);
-            try expect(record.files == 1 and record.bytes == "artifact body".len);
+            try expect(record.files == 1 and record.bytes == content.len);
             const artifact = try std.fs.path.join(gpa, &.{ jobs_path, "build", "artifacts", name, "reports", "out.txt" });
             defer gpa.free(artifact);
             const bytes = try cwd.readFileAlloc(io, artifact, gpa, .unlimited);
             defer gpa.free(bytes);
-            try expectEqualStrings("artifact body", bytes);
+            try expectEqualStrings(&content, bytes);
         }
     }
 

@@ -146,6 +146,7 @@ pub const AgentOptions = struct {
     name: []const u8,
     connect: ConnectOptions = .{},
     runners_n: u8 = BASE_RUNNERS_N,
+    compression: task_types.SyncCompression = .none,
     /// Optional diagnostics for errors.
     diagnostics: ?*GenericDiagnostics = null,
 };
@@ -180,6 +181,7 @@ pub fn runAgent(ctx: RunCtx, options: AgentOptions) !void {
         agent_data_dir,
     );
     defer agent.deinit();
+    agent.requested_compression = options.compression;
     const address: std.Io.net.IpAddress = try .parseIp4(
         options.connect.addr,
         options.connect.port,

@@ -129,6 +129,11 @@ const commands = &[_]zcli.Cmd{
                     .type = .Int,
                 },
             },
+            .{
+                .long_name = "compression",
+                .desc = "Compress remote file transfers and logs (none or zlib)",
+                .arg = .{ .name = "CODEC", .type = .Text },
+            },
             runner_n_option,
         },
         .action = cmdRunnerFn,
@@ -647,6 +652,11 @@ fn cmdRunnerFn(ptr: *anyopaque) !void {
 
     if (addr) |a| opts.connect.addr = a.value.?.string;
     if (port) |p| opts.connect.port = p;
+    if (cli.findOption("compression")) |opt| {
+        const codec = opt.value.?.string;
+        opts.compression = std.meta.stringToEnum(@TypeOf(opts.compression), codec) orelse
+            ctx.fatal("Invalid runner compression '{s}', expected 'none' or 'zlib'", .{codec});
+    }
 
     if (getRunnerAmount(ctx)) |n| opts.runners_n = n;
 

@@ -314,6 +314,7 @@ pub const AgentServer = struct {
         name: []const u8 = "runner1",
         /// Runner pool size of the agent.
         concurrency: usize = 2,
+        compression: protocol.SyncCompression = .none,
     };
 
     /// Bind a loopback listener, connect an agent to it and start the
@@ -344,6 +345,7 @@ pub const AgentServer = struct {
             env.data_dir,
         );
         errdefer self.agent.deinit();
+        self.agent.requested_compression = options.compression;
         try self.agent.connect(self.server.socket.address);
         self.agent_thread = try std.Thread.spawn(
             .{},
@@ -361,16 +363,21 @@ pub const AgentServer = struct {
         self.gpa.destroy(self);
     }
 
-    /// Accept the next connection and consume the agent's `register`
-    /// frame, returning the test-side endpoint.
+    /// Accept and acknowledge the next agent registration.
     pub fn acceptConn(self: *AgentServer) !*AgentConn {
         const stream = try self.server.accept(self.io);
         errdefer stream.close(self.io);
         var reader = try Connection.Reader.init(self.io, self.gpa, stream);
         errdefer reader.deinit();
-        const writer = Connection.Writer.init(self.io, self.gpa, stream);
+        var writer = Connection.Writer.init(self.io, self.gpa, stream);
+        errdefer writer.deinit();
         const register = try readTaggedMsg(self.gpa, &reader, .register);
-        register.deinit();
+        defer register.deinit();
+        const ack = try protocol.serialize(self.gpa, .{
+            .register_ack = .{ .compression = register.msg.register.compression },
+        });
+        defer self.gpa.free(ack);
+        try writer.sendFrame(ack);
         const conn = try self.gpa.create(AgentConn);
         conn.* = .{
             .io = self.io,
