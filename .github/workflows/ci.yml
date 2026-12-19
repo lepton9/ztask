@@ -9,8 +9,12 @@ on:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,9 +24,11 @@ jobs:
         uses: mlugg/setup-zig@v2
 
       - name: Check format
+        if: runner.os == 'Linux'
         run: zig fmt --check ./*.zig src/*.zig
+
       - name: Build and run tests
-        run: zig build ci
+        run: ${{ runner.os == 'Linux' && 'zig build ci' || 'zig build install test' }}
 
   release:
     needs: [test]
