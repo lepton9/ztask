@@ -433,6 +433,7 @@ pub const AgentConn = struct {
 
     /// Serialize and send one protocol message.
     pub fn send(self: *AgentConn, msg: protocol.Msg) !void {
+        if (self.closed) return error.ConnectionClosed;
         const payload = try msg.serialize(self.gpa);
         defer self.gpa.free(payload);
         try self.writer.sendFrame(payload);
@@ -518,6 +519,7 @@ pub const AgentConn = struct {
         comptime tag: std.meta.Tag(protocol.Msg),
         comptime read: anytype,
     ) !protocol.OwnedMsg {
+        if (self.closed) return error.ConnectionClosed;
         if (self.read_timeout == .none) return read(self.gpa, &self.reader, tag);
 
         const Read = struct {

@@ -511,6 +511,7 @@ test "filtered manifest lists each matching file once and limits requests" {
 }
 
 test "filtered manifest skips unreadable directories outside the include" {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     var env: TestEnv = try .init();
     defer env.deinit();
     var dir = try fs.Directory.init(env.io, env.gpa, env.path);

@@ -861,7 +861,7 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
 
     const job_id2: u64 = 501;
 
-    try conn.send(.{ .run_job = .{
+    try conn2.send(.{ .run_job = .{
         .job_id = job_id2,
         .task_id = task_id,
         .job_name = job_name,
@@ -870,8 +870,8 @@ test "remote_sync_pull_disconnect_tears_down_and_reconnects" {
         .sync = .pull,
         .retain = true,
     } });
-    (try conn.expectNextMsg(.job_start)).deinit();
-    (try conn.expectNextMsg(.job_finish)).deinit();
+    (try conn2.expectNextMsg(.job_start)).deinit();
+    (try conn2.expectNextMsg(.job_finish)).deinit();
 
     try conn2.send(.{ .sync_begin = .{
         .job_id = job_id2,
@@ -2167,9 +2167,9 @@ test "manager_multi_watch_register_remove" {
         \\ on:
         \\   watch:
         \\     -
-        \\       path: "{s}"
+        \\       path: '{s}'
         \\       recursive: true
-        \\     - "{s}"
+        \\     - '{s}'
         \\ jobs:
         \\   noop:
         \\     steps: []
@@ -2221,8 +2221,8 @@ test "manager_multi_watch_mixed_scopes_cleanup" {
         \\ id: 201
         \\ on:
         \\   watch:
-        \\     - "{s}"
-        \\     - path: "{s}"
+        \\     - '{s}'
+        \\     - path: '{s}'
         \\       recursive: true
         \\ jobs:
         \\   noop:
@@ -2270,8 +2270,8 @@ test "manager_watch_duplicate_roots_deduped" {
         \\ id: 202
         \\ on:
         \\   watch:
-        \\     - "{s}"
-        \\     - "{s}"
+        \\     - '{s}'
+        \\     - '{s}'
         \\ jobs:
         \\   noop:
         \\     steps: []
@@ -2323,7 +2323,7 @@ test "manager_watch_registration_rollback" {
         \\ name: rollback
         \\ id: 203
         \\ on:
-        \\   watch: "{s}"
+        \\   watch: '{s}'
         \\   interval: "01:00:00"
         \\   time: "08:00:00"
         \\ jobs:
@@ -2447,7 +2447,7 @@ test "manager_interval_and_watch_combo" {
         \\ id: 205
         \\ on:
         \\   interval: "01:00:00"
-        \\   watch: "{s}"
+        \\   watch: '{s}'
         \\ jobs:
         \\   noop:
         \\     steps: []
@@ -2654,7 +2654,7 @@ test "remote workspace sync phases keep dependent jobs waiting for the pull" {
     const source = try std.fmt.allocPrint(gpa,
         \\name: sync phases
         \\id: sync-phases
-        \\cwd: "{s}"
+        \\cwd: '{s}'
         \\jobs:
         \\  build:
         \\    run_on: remote:runner1
@@ -2768,7 +2768,7 @@ test "retrigger refreshes a finalizing task list entry" {
     const source = try std.fmt.allocPrint(gpa,
         \\name: retrigger
         \\id: retrigger
-        \\cwd: "{s}"
+        \\cwd: '{s}'
         \\on:
         \\  interval: "01:00:00"
         \\jobs:
@@ -2857,7 +2857,7 @@ test "remote artifacts publish with and without workspace sync" {
 
     const sync_config = try std.fmt.allocPrint(gpa,
         \\sync:
-        \\  root: "{s}"
+        \\  root: '{s}'
         \\  mode: persistent
         \\  direction: both
         \\  exclude:
@@ -2878,8 +2878,8 @@ test "remote artifacts publish with and without workspace sync" {
             \\    run_on: remote:runner1
             \\    steps:
             \\      - command: "mkdir reports"
-            \\      - command: "cp {s} reports/out.txt"
-            \\      - command: "cp {s} unrelated.txt"
+            \\      - command: 'cp {s} reports/out.txt'
+            \\      - command: 'cp {s} unrelated.txt'
             \\      - command: "{s}"
             \\    artifacts:
             \\      - name: all-reports

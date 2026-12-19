@@ -514,12 +514,13 @@ test "directory_root_is_canonical" {
 
     // A root reached through a symlinked parent is stored as the real path.
     try env.dir.createDirPath(io, "real/ws");
-    try env.dir.symLink(io, "real", "link", .{});
+    try env.dir.symLink(io, "real", "link", .{ .is_directory = true });
     const root = try std.fs.path.join(gpa, &.{ env.path, "link/ws" });
     defer gpa.free(root);
 
     var dir = try Directory.init(io, gpa, root);
     defer dir.deinit();
-    try expect(std.mem.endsWith(u8, dir.root, "real/ws"));
-    try expect(std.mem.indexOf(u8, dir.root, "/link/") == null);
+    const expected = try env.dir.realPathFileAlloc(io, "real/ws", gpa);
+    defer gpa.free(expected);
+    try expectEqualStrings(expected, dir.root);
 }

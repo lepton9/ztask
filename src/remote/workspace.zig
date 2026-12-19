@@ -272,15 +272,21 @@ test "store_layout" {
 
     const root = try store.workspaceDir(gpa, .persistent, "task1", "build", null);
     defer gpa.free(root);
-    try expect(std.mem.endsWith(u8, root, "workspaces/persistent/task1/build"));
+    const expected_root = try env.workspacePath("task1", "build");
+    defer gpa.free(expected_root);
+    try std.testing.expectEqualStrings(expected_root, root);
 
     const staging = try store.workspaceDir(gpa, .ephemeral, "task1", "build", 42);
     defer gpa.free(staging);
-    try expect(std.mem.endsWith(u8, staging, "workspaces/ephemeral/task1/build/42"));
+    const expected_staging = try env.stagingPath("task1", "build", 42);
+    defer gpa.free(expected_staging);
+    try std.testing.expectEqualStrings(expected_staging, staging);
 
     const manifest = try store.manifestPath(gpa, "task1", "build");
     defer gpa.free(manifest);
-    try expect(std.mem.endsWith(u8, manifest, "workspaces/persistent/task1/build.manifest.json"));
+    const expected_manifest = try std.fs.path.join(gpa, &.{ env.data_dir, "workspaces", "persistent", "task1", "build.manifest.json" });
+    defer gpa.free(expected_manifest);
+    try std.testing.expectEqualStrings(expected_manifest, manifest);
 
     // Workspace roots are created on demand
     const created_root = try store.createWorkspaceDir(io, gpa, .persistent, "task1", "build2", null);
@@ -314,7 +320,7 @@ test "symlink_escape" {
     try env.dir.writeFile(io, .{ .sub_path = "ws/a.txt", .data = "x" });
     try env.dir.createDirPath(io, "ws/real_dir");
     try env.dir.writeFile(io, .{ .sub_path = "ws/real_dir/f.txt", .data = "x" });
-    try env.dir.symLink(io, "real_dir", "ws/inner", .{});
+    try env.dir.symLink(io, "real_dir", "ws/inner", .{ .is_directory = true });
 
     // Regular paths and internal symlinks are fine
     try ensureNoSymlinkEscape(io, gpa, root, "a.txt");
@@ -322,25 +328,25 @@ test "symlink_escape" {
     try ensureNoSymlinkEscape(io, gpa, root, "inner/f.txt");
     try ensureNoSymlinkEscape(io, gpa, root, "new_dir/new_file.txt");
 
-    // Absolute symlink pointing outside
-    try env.dir.symLink(io, "/etc", "ws/outside", .{});
+    // Use the temporary parent as an existing directory outside the workspace.
+    try env.dir.symLink(io, env.path, "ws/outside", .{ .is_directory = true });
     try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "outside"));
-    try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "outside/passwd"));
+    try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "outside/ws"));
 
     // Relative symlink escaping the root
-    try env.dir.symLink(io, "../../../etc", "ws/updir", .{});
+    try env.dir.symLink(io, "..", "ws/updir", .{ .is_directory = true });
     try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "updir"));
 
     // Symlink in a parent chain
-    try env.dir.symLink(io, "/etc", "ws/chain", .{});
-    try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "chain/x/y"));
+    try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "outside/x/y"));
 
-    // Dangling symlink pointing outside
-    try env.dir.symLink(io, "/definitely/not/here/x", "ws/dangling", .{});
+    // Dangling symlinks pointing outside
+    const missing = try std.fs.path.join(gpa, &.{ env.path, "missing" });
+    defer gpa.free(missing);
+    try env.dir.symLink(io, missing, "ws/dangling", .{});
     try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "dangling"));
 
-    // Dangling relative symlink escaping the root
-    try env.dir.symLink(io, "../../../definitely/not/here", "ws/dangling_rel", .{});
+    try env.dir.symLink(io, ".." ++ std.fs.path.sep_str ++ "missing", "ws/dangling_rel", .{});
     try expectError(error.SymlinkEscape, ensureNoSymlinkEscape(io, gpa, root, "dangling_rel"));
 
     // A dangling symlink inside the root
