@@ -651,15 +651,17 @@ fn parseSyncSpec(
 
     if (map.get("compression")) |compression_val| {
         const compression_cx = cx.at("compression");
-        const raw = try requireScalar(compression_cx, compression_val);
+        const raw = try requireScalarMsg(compression_cx, compression_val, "Must be a string or bool");
         compression = blk: {
             const trimmed = try parseStringField(raw);
+            if (std.ascii.eqlIgnoreCase(trimmed, "true")) break :blk .zlib;
+            if (std.ascii.eqlIgnoreCase(trimmed, "false")) break :blk .none;
             break :blk std.meta.stringToEnum(task.SyncCompression, trimmed) orelse
                 error.InvalidSyncCompression;
         } catch return compression_cx.failf(
             ParseError.InvalidSyncCompression,
             null,
-            "Invalid sync compression '{s}', expected 'none' or 'zlib'",
+            "Invalid sync compression '{s}', expected 'true', 'false', 'none', or 'zlib'",
             .{raw},
         );
     }
@@ -1814,6 +1816,26 @@ test "parse_sync" {
     try expectEqual(null, job_sync.compression);
     try expect(job_sync.exclude.len == 1);
     try expectEqualStrings("*.o", job_sync.exclude[0]);
+}
+
+test "parse_sync_compression_booleans" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "true", "false" }, [_]task.SyncCompression{ .zlib, .none }) |value, expected| {
+        const source = try std.fmt.allocPrint(gpa,
+            \\ name: test
+            \\ sync:
+            \\   compression: {s}
+            \\ jobs:
+            \\   build:
+            \\     run_on: remote:runner1
+            \\     steps: []
+        , .{value});
+        defer gpa.free(source);
+        const t = try parseTaskBuffer(io, gpa, source);
+        defer t.deinit(gpa);
+        try expectEqual(@as(?task.SyncCompression, expected), t.sync.?.compression);
+    }
 }
 
 test "parse_sync_defaults" {
