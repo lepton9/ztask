@@ -15,6 +15,30 @@ queued_bytes: usize = 0,
 budget_bytes: usize = BUDGET_THRESHOLD_BYTES,
 /// No new frames are accepted.
 closed: bool = false,
+waiters: std.DoublyLinkedList = .{},
+
+/// A one-shot notification for producers multiplexing queue capacity with
+/// other events. The callback runs under the queue lock and must never block.
+pub const CapacityWaiter = struct {
+    notify: queue.Notify,
+    link: std.DoublyLinkedList.Node = .{},
+    armed: bool = false,
+};
+
+pub fn disarm(self: *OutboundFrameQueue, waiter: *CapacityWaiter) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (waiter.armed) self.waiters.remove(&waiter.link);
+    waiter.armed = false;
+}
+
+fn notifyWaiters(self: *OutboundFrameQueue) void {
+    while (self.waiters.popFirst()) |link| {
+        const waiter: *CapacityWaiter = @fieldParentPtr("link", link);
+        waiter.armed = false;
+        waiter.notify.callback(waiter.notify.ptr);
+    }
+}
 
 /// Pause bulk production at this many queued bytes.
 pub const BUDGET_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
@@ -37,6 +61,7 @@ pub fn finish(self: *OutboundFrameQueue) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.closed = true;
+        self.notifyWaiters();
     }
     self.cond.broadcast(self.io);
 }
@@ -47,6 +72,7 @@ pub fn close(self: *OutboundFrameQueue, gpa: std.mem.Allocator) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.closed = true;
+        self.notifyWaiters();
         while (self.frames.pop()) |frame| gpa.free(frame);
         self.queued_bytes = 0;
     }
@@ -86,13 +112,29 @@ pub fn tryEnqueue(
     gpa: std.mem.Allocator,
     frame: []u8,
 ) error{ Closed, Backpressure, OutOfMemory }!void {
+    return self.tryEnqueueOrArm(gpa, frame, null);
+}
+
+/// Arm the waiter atomically with observing a full queue to avoid lost wakes.
+pub fn tryEnqueueOrArm(
+    self: *OutboundFrameQueue,
+    gpa: std.mem.Allocator,
+    frame: []u8,
+    waiter: ?*CapacityWaiter,
+) error{ Closed, Backpressure, OutOfMemory }!void {
     {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return error.Closed;
         if (self.queued_bytes > 0 and
             self.queued_bytes + frame.len > self.budget_bytes)
+        {
+            if (waiter) |w| if (!w.armed) {
+                self.waiters.append(&w.link);
+                w.armed = true;
+            };
             return error.Backpressure;
+        }
         try self.frames.append(gpa, frame);
         self.queued_bytes += frame.len;
     }
@@ -123,6 +165,7 @@ pub fn pop(self: *OutboundFrameQueue) ?[]u8 {
     const frame: ?[]u8 = blk: while (true) {
         if (self.frames.pop()) |popped| {
             self.queued_bytes -|= popped.len;
+            self.notifyWaiters();
             break :blk popped;
         }
         if (self.closed) break :blk null;
@@ -141,6 +184,7 @@ pub fn tryPop(self: *OutboundFrameQueue) ?[]u8 {
         return null;
     };
     self.queued_bytes -|= frame.len;
+    self.notifyWaiters();
     self.mutex.unlock(self.io);
     self.cond.broadcast(self.io);
     return frame;
@@ -303,4 +347,30 @@ test "pop_wakes_on_close" {
     q.close(gpa);
     thread.join();
     try expect(popper.frame == null);
+}
+
+test "capacity wakeups coalesce and disarm before producer teardown" {
+    const Counter = struct {
+        n: usize = 0,
+        fn wake(ctx: *anyopaque) void {
+            const counter: *@This() = @ptrCast(@alignCast(ctx));
+            counter.n += 1;
+        }
+    };
+    var counter: Counter = .{};
+    var waiter: CapacityWaiter = .{ .notify = .{ .ptr = &counter, .callback = Counter.wake } };
+    const gpa = std.testing.allocator;
+    var q = OutboundFrameQueue.init(std.testing.io);
+    defer q.deinit(gpa);
+    q.budget_bytes = 1;
+    try q.enqueue(gpa, try gpa.dupe(u8, "a"));
+    var pending = [_]u8{'b'};
+    for (0..2) |_| try expectError(error.Backpressure, q.tryEnqueueOrArm(gpa, &pending, &waiter));
+    gpa.free(q.tryPop().?);
+    try expect(counter.n == 1);
+    try q.enqueue(gpa, try gpa.dupe(u8, "c"));
+    try expectError(error.Backpressure, q.tryEnqueueOrArm(gpa, &pending, &waiter));
+    q.disarm(&waiter);
+    q.finish();
+    try expect(counter.n == 1);
 }
