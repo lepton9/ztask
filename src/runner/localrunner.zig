@@ -45,6 +45,7 @@ pub const ResultError = error{
     RunnerNotConnected,
     MessageTooLarge,
     SyncFailed,
+    TerminalFailed,
 };
 
 pub const ExecResult = struct {
@@ -80,8 +81,15 @@ pub const LocalRunner = struct {
     /// Execution mode of the job
     mode: ExecMode = .piped,
 
-    /// Map job nodes to their child processes
-    pub const ExecMode = enum { piped, attached };
+    pub const ExecMode = union(enum) {
+        /// Run in the background and pipe outputs to a log file.
+        piped,
+        /// Run in the foreground.
+        attached,
+        /// Run on a pseudo-terminal. PTY sessions are borrowed
+        /// until the runner thread is joined.
+        pty: *@import("../terminal/PtySession.zig"),
+    };
 
     /// Run a job in the background.
     pub fn runJob(
@@ -98,6 +106,7 @@ pub const LocalRunner = struct {
     ///
     /// - `.piped` background execution
     /// - `.attached` runs in the foreground with inherited stdio
+    /// - `.pty` runs each step on a controlling pseudo-terminal
     pub fn runJobWithMode(
         self: *LocalRunner,
         gpa: std.mem.Allocator,
@@ -251,7 +260,9 @@ pub const LocalRunner = struct {
     /// Join the runner thread
     pub fn finishJob(self: *LocalRunner) void {
         self.running.store(false, .seq_cst);
+        if (self.mode == .pty) self.mode.pty.wake();
         if (self.thread) |t| t.join();
+        self.mode = .piped;
         self.thread = null;
         self.mutex.lockUncancelable(self.io);
         self.process_id = null;
@@ -263,7 +274,7 @@ pub const LocalRunner = struct {
     /// Force runner to stop executing the job if running
     pub fn forceStop(self: *LocalRunner) void {
         switch (self.mode) {
-            .piped => self.finishJob(),
+            .piped, .pty => self.finishJob(),
             .attached => {
                 self.running.store(false, .seq_cst);
 
@@ -340,6 +351,9 @@ pub const LocalRunner = struct {
         });
 
         switch (mode) {
+            .pty => |session| return termToResult(
+                try session.run(gpa, argv.items, self.cwd, &self.running),
+            ),
             .attached => {
                 const is_posix = builtin.os.tag != .windows and
                     builtin.os.tag != .wasi;
