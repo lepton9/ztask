@@ -7,7 +7,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
 /// The protocol version.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 /// Maximum serialized size of one message frame, excluding the 4-byte
 /// length header.
@@ -123,6 +123,13 @@ pub const Msg = union(enum) {
     file_done: FileDoneMsg,
     sync_end: SyncEndMsg,
     sync_ack: SyncAckMsg,
+    /// After job_start reserves a runner, the manager supplies the initial PTY size.
+    terminal_ready: TerminalResize,
+    terminal_input: TerminalData,
+    terminal_output: TerminalData,
+    terminal_resize: TerminalResize,
+    /// Bytes consumed by the receiving terminal in either direction.
+    terminal_ack: TerminalAck,
 
     const Tag = std.meta.Tag(Msg);
 
@@ -310,6 +317,7 @@ pub const RunJobMsg = struct {
     /// Whether the finished job's workspace is retained on the agent
     /// until it is explicitly released, e.g. for post-job pulls.
     retain: bool = false,
+    terminal: ?TerminalConfig = null,
     /// The executed steps of this job.
     steps: ListView(task.Step),
 
@@ -358,6 +366,14 @@ pub const JobEndMsg = struct {
     /// Explains why the job failed, if available.
     message: ?[]const u8 = null,
 };
+
+pub const TerminalSize = @import("../terminal/types.zig").Size;
+pub const TerminalConfig = struct { term: []const u8 };
+pub const TerminalData = struct { job_id: u64, data: []const u8 };
+pub const TerminalResize = struct { job_id: u64, size: TerminalSize };
+pub const TerminalAck = struct { job_id: u64, bytes: u32 };
+/// Maximum unacknowledged bytes per job, counted separately in each direction.
+pub const TERMINAL_WINDOW = 64 * 1024;
 
 pub const JobLogMsg = struct {
     job_id: u64,

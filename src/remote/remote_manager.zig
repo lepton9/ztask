@@ -1,5 +1,7 @@
 const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
+const AttachedTerminal = @import("AttachedTerminal.zig");
+const Console = @import("../terminal/Console.zig");
 const protocol = @import("protocol.zig");
 const compression = @import("compression.zig");
 const sync = @import("sync.zig");
@@ -117,6 +119,8 @@ pub const DispatchRequest = struct {
     job_name: []u8,
     /// Owned copy of the agent matching spec.
     agent: RemoteRunSpec,
+    /// Run the job in foreground.
+    attached: bool = false,
     /// Serialized `run_job` message.
     run_job_payload: ?[]u8 = null,
     /// Socket handle of the connected remote agent the job was
@@ -395,6 +399,13 @@ pub const RemoteManager = struct {
     event_sink: ?EventSink = null,
     agent_count: std.atomic.Value(usize) = .init(0),
 
+    term: []const u8 = "xterm-256color",
+    terminal: ?AttachedTerminal = null,
+    /// Published under mutex only while blocked in console.wait.
+    waiting_console: ?*Console = null,
+    /// Is a terminal for running a job active and in the foreground.
+    terminal_active: std.atomic.Value(bool) = .init(false),
+
     /// Source of globally unique dispatch ids.
     next_dispatch_id: std.atomic.Value(u64) = .init(1),
 
@@ -471,10 +482,7 @@ pub const RemoteManager = struct {
     pub fn stop(self: *RemoteManager) void {
         self.running.store(false, .seq_cst);
         if (self.thread) |thread| {
-            self.mutex.lockUncancelable(self.io);
-            self.work_pending.store(true, .seq_cst);
-            self.cond.signal(self.io);
-            self.mutex.unlock(self.io);
+            self.wake();
             thread.join();
             self.thread = null;
         }
@@ -511,7 +519,7 @@ pub const RemoteManager = struct {
         const self: *RemoteManager = @ptrCast(@alignCast(opq));
         self.mutex.lockUncancelable(self.io);
         self.work_pending.store(true, .seq_cst);
-        self.cond.signal(self.io);
+        if (self.waiting_console) |console| console.wake() else self.cond.signal(self.io);
         self.mutex.unlock(self.io);
     }
 
@@ -521,6 +529,7 @@ pub const RemoteManager = struct {
     }
 
     fn run(self: *RemoteManager) void {
+        defer if (self.terminal) |t| self.closeTerminal(t.job_id);
         while (self.running.load(.seq_cst)) {
             self.drainCommands() catch |err|
                 log.err("Failed to process remote commands: {s}", .{@errorName(err)});
@@ -533,22 +542,14 @@ pub const RemoteManager = struct {
             self.dispatchJobs() catch |err|
                 log.err("Failed to dispatch remote jobs: {s}", .{@errorName(err)});
             self.sweepSyncs();
+            self.pumpTerminal();
 
-            // Wait if there is work to do
-            self.mutex.lockUncancelable(self.io);
-            while (self.running.load(.seq_cst) and
-                !self.work_pending.swap(false, .seq_cst))
-            {
-                self.cond.waitTimeout(
-                    self.io,
-                    &self.mutex,
-                    self.waitTimeout(),
-                ) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => break,
-                };
-            }
-            self.mutex.unlock(self.io);
+            self.waitForWork() catch |err| {
+                const t = if (self.terminal) |*t| t else continue;
+                const req = self.dispatched_jobs.get(t.job_id) orelse continue;
+                const agent = self.agents.getPtr(req.agent_fd.?) orelse continue;
+                self.failTerminal(agent, t.job_id, err);
+            };
         }
 
         // One final pass so commands queued are still processed and delivered
@@ -609,7 +610,20 @@ pub const RemoteManager = struct {
         steps: []const task.Step,
         sync_spec: ?SyncSpec,
         artifact_pull: ?ArtifactPull,
-    ) error{ OutOfMemory, FrameTooLarge, Closed }!u64 {
+    ) !u64 {
+        return self.pushDispatchWithMode(task_id, job_name, agent, steps, sync_spec, artifact_pull, false);
+    }
+
+    pub fn pushDispatchWithMode(
+        self: *RemoteManager,
+        task_id: []const u8,
+        job_name: []const u8,
+        agent: RemoteRunSpec,
+        steps: []const task.Step,
+        sync_spec: ?SyncSpec,
+        artifact_pull: ?ArtifactPull,
+        attached: bool,
+    ) !u64 {
         const dispatch_id = self.next_dispatch_id.fetchAdd(1, .monotonic);
 
         const sync_s: ?SyncSpec = if (sync_spec) |s| blk: {
@@ -630,6 +644,7 @@ pub const RemoteManager = struct {
             .workspace = if (sync_s) |s| s.mode else .none,
             .sync = if (sync_s) |s| s.direction else null,
             .retain = retain,
+            .terminal = if (attached) .{ .term = self.term } else null,
             .steps = .fromSlice(steps),
         } });
         errdefer self.gpa.free(run_job_payload);
@@ -655,6 +670,7 @@ pub const RemoteManager = struct {
             .job_name = job_name_copy,
             .agent = .{ .name = agent_name, .addr = agent_addr },
             .run_job_payload = run_job_payload,
+            .attached = attached,
             .sync = sync_s,
             .artifact_pull = pull,
         } });
@@ -687,6 +703,7 @@ pub const RemoteManager = struct {
 
     /// Process messages parsed by the blocking per-agent reader workers.
     fn drainAgentInbox(self: *RemoteManager) !void {
+        var batch: usize = 0;
         while (self.incoming_frames.pop()) |item| switch (item) {
             .accepted => |conn| try self.newAgent(conn),
             .frame => |frame| {
@@ -694,7 +711,15 @@ pub const RemoteManager = struct {
                 const agent = self.agents.getPtr(frame.socket_handle) orelse {
                     continue;
                 };
-                self.handleMessage(agent, frame.parsed.msg) catch |err| return err;
+                try self.handleMessage(agent, frame.parsed.msg);
+
+                // Keep keyboard input responsive under continuous output.
+                batch += 1;
+                if (self.terminal != null and batch >= 32) {
+                    batch = 0;
+                    self.pumpTerminal();
+                    try self.drainCommands();
+                }
             },
             .malformed => |frame| {
                 if (!self.agents.contains(frame.socket_handle)) continue;
@@ -764,7 +789,60 @@ pub const RemoteManager = struct {
         } };
     }
 
-    /// Handle a parsed message sent to the manager
+    fn closeTerminal(self: *RemoteManager, id: u64) void {
+        const t = if (self.terminal) |*t| t else return;
+        if (t.job_id != id) return;
+        t.deinit(self.gpa);
+        self.terminal = null;
+        self.terminal_active.store(false, .release);
+    }
+
+    /// Fail the job and close its terminal.
+    fn failTerminal(self: *RemoteManager, agent: *AgentHandle, id: u64, err: anyerror) void {
+        self.closeTerminal(id);
+        const kv = self.dispatched_jobs.fetchRemove(id) orelse return;
+        const req = kv.value;
+        defer req.deinit(self.gpa);
+        self.sendReleaseJob(agent, id);
+        const event = self.makeJobFinishedEvent(
+            req.task_id,
+            id,
+            false,
+            error.TerminalFailed,
+            @errorName(err),
+            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        ) catch return;
+        self.emitEvent(event) catch {};
+    }
+
+    fn pumpTerminal(self: *RemoteManager) void {
+        const t = if (self.terminal) |*t| t else return;
+        const req = self.dispatched_jobs.getPtr(t.job_id) orelse
+            return self.closeTerminal(t.job_id);
+        const agent = self.agents.getPtr(req.agent_fd.?) orelse
+            return self.closeTerminal(t.job_id);
+        t.pump(&agent.workers.outbox) catch |err|
+            return self.failTerminal(agent, t.job_id, err);
+
+        // Restore the console only after the last output has drained.
+        if (t.buffer.len == 0) {
+            const msg = t.finish orelse return;
+            t.finish = null;
+            defer if (msg.message) |m| self.gpa.free(m);
+            self.handleJobFinish(agent, msg) catch |err|
+                log.err("Failed to finish attached job: {s}", .{@errorName(err)});
+        }
+    }
+
+    /// Return the terminal for the job if it has one.
+    fn terminalFor(self: *RemoteManager, agent: *AgentHandle, id: u64) ?*AttachedTerminal {
+        const t = if (self.terminal) |*t| t else return null;
+        if (t.job_id != id) return null;
+        const req = self.dispatched_jobs.getPtr(id) orelse return null;
+        return if (req.sentOver(agent.fd())) t else null;
+    }
+
+    /// Handle a parsed message sent to the manager.
     fn handleMessage(
         self: *RemoteManager,
         agent: *AgentHandle,
@@ -775,12 +853,37 @@ pub const RemoteManager = struct {
             .heartbeat => agent.last_heartbeat = std.Io.Timestamp.now(self.io, .real).toSeconds(),
             .job_start => |m| {
                 const req = self.dispatched_jobs.getPtr(m.job_id) orelse return;
+                if (!req.sentOver(agent.fd()) or
+                    req.run_job_payload != null or req.result_emitted) return;
+
+                if (req.attached) {
+                    if (self.terminal) |t| {
+                        if (t.job_id == m.job_id) return;
+                        return self.failTerminal(agent, m.job_id, error.TerminalBusy);
+                    }
+                    self.terminal = AttachedTerminal.init(
+                        self.gpa,
+                        m.job_id,
+                        &agent.workers.outbox,
+                    ) catch |err| return self.failTerminal(agent, m.job_id, err);
+                    self.terminal_active.store(true, .release);
+                }
+
                 const task_id = try self.gpa.dupe(u8, req.task_id);
                 try self.emitEvent(.{ .job_started = .{
                     .task_id = task_id,
                     .dispatch_id = m.job_id,
                     .timestamp_ms = m.timestamp,
                 } });
+            },
+            .terminal_output => |m| {
+                const t = self.terminalFor(agent, m.job_id) orelse return;
+                t.display(&agent.workers.outbox, m.data) catch |err|
+                    self.failTerminal(agent, m.job_id, err);
+            },
+            .terminal_ack => |m| {
+                const t = self.terminalFor(agent, m.job_id) orelse return;
+                if (m.bytes <= t.outstanding) t.outstanding -= m.bytes;
             },
             .job_log => |m| try self.handleJobLog(agent, m),
             .job_finish => |m| try self.handleJobFinish(agent, m),
@@ -824,7 +927,7 @@ pub const RemoteManager = struct {
 
     fn handleJobLog(self: *RemoteManager, agent: *AgentHandle, msg: protocol.JobLogMsg) !void {
         const req = self.dispatched_jobs.getPtr(msg.job_id) orelse return;
-        if (!req.sentOver(agent.fd())) return;
+        if (!req.sentOver(agent.fd()) or req.attached) return;
 
         const event: RemoteEvent = blk: {
             const log_data = self.decodeJobLog(
@@ -897,6 +1000,17 @@ pub const RemoteManager = struct {
             log.debug("Ignoring duplicate job_finish for job {x}", .{msg.job_id});
             return;
         }
+        if (self.terminalFor(agent, msg.job_id)) |t| {
+            if (t.finish != null) return;
+            if (t.buffer.len != 0) {
+                var saved = msg;
+                if (msg.message) |m| saved.message = self.gpa.dupe(u8, m) catch |err|
+                    return self.failTerminal(agent, msg.job_id, err);
+                t.finish = saved;
+                return;
+            }
+        }
+        self.closeTerminal(msg.job_id);
         req.result_emitted = true;
         req.job_success = msg.success;
 
@@ -1189,15 +1303,40 @@ pub const RemoteManager = struct {
         }
     }
 
-    /// The timeout for the manager loop's next condition wait.
-    fn waitTimeout(self: *RemoteManager) std.Io.Timeout {
-        const deadline_ms = self.nextDeadlineMs() orelse return .none;
+    fn waitForWork(self: *RemoteManager) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.running.load(.seq_cst) and !self.work_pending.swap(false, .seq_cst)) {
+            const wait_ms = self.waitTimeoutMs();
+
+            // Publish the console before unlocking so wake() can interrupt the poll.
+            if (self.terminal) |*t| {
+                const poll_ms: i32 = if (wait_ms) |ms|
+                    @intCast(@min(ms, std.math.maxInt(i32)))
+                else
+                    -1;
+                self.waiting_console = &t.console;
+                self.mutex.unlock(self.io);
+                defer {
+                    self.mutex.lockUncancelable(self.io);
+                    self.waiting_console = null;
+                }
+                return t.wait(poll_ms);
+            }
+
+            const timeout: std.Io.Timeout = if (wait_ms) |ms| .{ .duration = .{
+                .raw = .fromMilliseconds(ms),
+                .clock = .awake,
+            } } else .none;
+            self.cond.waitTimeout(self.io, &self.mutex, timeout) catch return;
+        }
+    }
+
+    /// Milliseconds until the next deadline, or null to wait indefinitely.
+    fn waitTimeoutMs(self: *RemoteManager) ?i64 {
+        const deadline_ms = self.nextDeadlineMs() orelse return null;
         const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
-        const wait_ms = @max(0, deadline_ms - now_ms);
-        return .{ .duration = .{
-            .raw = .fromMilliseconds(wait_ms),
-            .clock = .awake,
-        } };
+        return @max(0, deadline_ms - now_ms);
     }
 
     /// Find the earliest pending deadline, or null when nothing
@@ -1858,6 +1997,7 @@ pub const RemoteManager = struct {
     /// Cancel a job from running. Send a cancel request to the
     /// remote agent if currently running.
     fn cancelJobNow(self: *RemoteManager, job_id: u64) !void {
+        self.closeTerminal(job_id);
         if (self.takeSync(job_id)) |st| {
             defer st.deinit(self.gpa);
             self.emitSyncTerminal(st, .failed);
@@ -2049,6 +2189,7 @@ pub const RemoteManager = struct {
             } else break;
             const kv = self.dispatched_jobs.fetchRemove(job_id) orelse continue;
             var req = kv.value;
+            self.closeTerminal(job_id);
             if (req.result_emitted or req.currentPhase() != .none) {
                 self.dropDispatchEntry(&req);
                 continue;

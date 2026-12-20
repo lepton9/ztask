@@ -2941,6 +2941,111 @@ test "remote artifacts publish with and without workspace sync" {
     try expectError(error.FileNotFound, pulled.access(io, "reports/out.txt", .{}));
 }
 
+test "remote_attached_job_uses_controlling_terminal_and_forwards_input_and_resize" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const fx = try testutil.AgentServer.start(&env, .{});
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+
+    conn.read_timeout = idle_timeout;
+    const id = 42;
+    const script =
+        \\set -e
+        \\test -t 0 && test -t 1 && test -t 2 || exit 1
+        \\test "$TERM" = vt100
+        \\test "$(stty size)" = "33 99"
+        \\stty -echo
+        \\printf 'ready' >/dev/tty
+        \\read answer
+        \\test "$answer" = hello
+        \\test "$(stty size)" = "38 120"
+        \\printf 'done' >&2
+    ;
+    try conn.sendSyncBegin(id, "pty", "interactive", .ephemeral, &.{});
+    try conn.sendFile(id, "check.sh", script);
+    const steps = [_]task_types.Step{.{ .command = .{ .value = "sh check.sh" } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = id,
+        .task_id = "pty",
+        .job_name = "interactive",
+        .workspace = .ephemeral,
+        .steps = .fromSlice(&steps),
+        .terminal = .{ .term = "vt100" },
+    } });
+    try conn.sendManifest(id, 1, &.{.{ .path = "check.sh", .size = script.len, .mtime_ms = 0 }});
+    try conn.send(.{ .sync_end = .{ .job_id = id } });
+    try conn.expectSyncAck(id, true);
+    const start = try conn.readMsg(.job_start);
+    defer start.deinit();
+    try expectEqual(id, start.msg.job_start.job_id);
+    try conn.send(.{ .terminal_ready = .{ .job_id = id, .size = .{ .rows = 33, .cols = 99 } } });
+    const ready = try conn.readMsg(.terminal_output);
+    defer ready.deinit();
+    try expectEqual(id, ready.msg.terminal_output.job_id);
+    try expectEqualStrings("ready", ready.msg.terminal_output.data);
+    try conn.send(.{ .terminal_resize = .{ .job_id = id, .size = .{ .rows = 38, .cols = 120 } } });
+    try conn.send(.{ .terminal_input = .{ .job_id = id, .data = "hello\r" } });
+    const done = try conn.readMsg(.terminal_output);
+    defer done.deinit();
+    try expectEqualStrings("done", done.msg.terminal_output.data);
+    try conn.expectJobFinish(id, true);
+}
+
+test "remote_attached_job_can_be_cancelled_before_terminal_ready_and_runner_reused" {
+    try checkAttachedCancellation(false);
+}
+
+test "remote_attached_job_can_be_cancelled_under_backpressure_and_runner_reused" {
+    try checkAttachedCancellation(true);
+}
+
+fn checkAttachedCancellation(ready: bool) !void {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const fx = try testutil.AgentServer.start(&env, .{ .concurrency = 1 });
+    defer fx.deinit();
+    const conn = try fx.acceptConn();
+    defer conn.deinit();
+    conn.read_timeout = idle_timeout;
+
+    const steps = [_]task_types.Step{.{ .command = .{ .value = "yes" } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = 1,
+        .task_id = "pty",
+        .job_name = "producer",
+        .workspace = .none,
+        .steps = .fromSlice(&steps),
+        .terminal = .{ .term = "vt100" },
+    } });
+    const start = try conn.readMsg(.job_start);
+    defer start.deinit();
+    try expectEqual(1, start.msg.job_start.job_id);
+    const dimensions: protocol.TerminalResize = .{ .job_id = 1, .size = .{ .rows = 24, .cols = 80 } };
+    if (ready) {
+        try conn.send(.{ .terminal_ready = dimensions });
+        // Withhold acknowledgements so the agent cannot drain the process.
+        const bytes = try conn.readMsg(.terminal_output);
+        defer bytes.deinit();
+        try expect(bytes.msg.terminal_output.data.len > 0);
+    }
+    const next = [_]task_types.Step{.{ .command = .{ .value = "true" } }};
+    try conn.send(.{ .run_job = .{
+        .job_id = 2,
+        .task_id = "pty",
+        .job_name = "piped",
+        .workspace = .none,
+        .steps = .fromSlice(&next),
+    } });
+    try conn.send(.{ .release_job = .{ .job_id = 1 } });
+    try conn.send(.{ .terminal_ready = dimensions });
+    try conn.send(.{ .terminal_input = .{ .job_id = 1, .data = "stale" } });
+    try conn.expectJobFinish(2, true);
+}
+
 test "examples" {
     var env: TestEnv = try .init();
     defer env.deinit();

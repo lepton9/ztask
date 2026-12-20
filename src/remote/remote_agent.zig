@@ -10,6 +10,7 @@ const LogEncoder = @import("compression.zig").Encoder(protocol.MAX_JOB_LOG_DATA_
 
 const Queue = @import("../types/queue.zig").Queue;
 const MutexQueue = @import("../types/queue.zig").MutexQueue;
+const PtySession = @import("../terminal/PtySession.zig");
 const LocalRunner = localrunner.LocalRunner;
 const JobNode = localrunner.JobNode;
 const Result = localrunner.Result;
@@ -51,11 +52,69 @@ const JobEntry = struct {
     /// Whether the finished job's workspace is retained until the job
     /// is released, e.g. for post-job pulls.
     retain: bool = false,
+    /// The PTY terminal used for running the job, or null if none.
+    terminal: ?*Terminal = null,
+};
+
+/// Bridge the runner's byte stream to the connection. Only the runner writes
+/// frames here. The agent thread returns credit as the viewer consumes output.
+const Terminal = struct {
+    session: PtySession,
+    ready: bool = false,
+    job_id: u64,
+    gpa: std.mem.Allocator,
+    writer: *Connection.Writer,
+    waiter: @import("OutboundFrameQueue.zig").CapacityWaiter,
+    outstanding: std.atomic.Value(usize) = .init(0),
+
+    comptime {
+        if (protocol.TERMINAL_WINDOW > PtySession.input_capacity)
+            @compileError("The terminal input window exceeds the PTY buffer");
+    }
+
+    fn writable(ctx: *anyopaque) void {
+        const self: *Terminal = @ptrCast(@alignCast(ctx));
+        self.session.wake();
+    }
+
+    fn send(self: *Terminal, msg: protocol.Msg) !void {
+        const payload = try protocol.serialize(self.gpa, msg);
+        errdefer self.gpa.free(payload);
+        if (payload.len > protocol.MAX_FRAME_SIZE) return error.FrameTooLarge;
+        try self.writer.send_queue.tryEnqueueOrArm(self.gpa, payload, &self.waiter);
+    }
+
+    fn output(ctx: *anyopaque, bytes: []const u8) !void {
+        const self: *Terminal = @ptrCast(@alignCast(ctx));
+        if (self.outstanding.load(.acquire) + bytes.len > protocol.TERMINAL_WINDOW)
+            return error.Backpressure;
+        // Reserve credit before enqueueing because an ack can race with send returning.
+        _ = self.outstanding.fetchAdd(bytes.len, .acq_rel);
+        errdefer _ = self.outstanding.fetchSub(bytes.len, .acq_rel);
+        try self.send(.{ .terminal_output = .{ .job_id = self.job_id, .data = bytes } });
+    }
+
+    fn consumed(ctx: *anyopaque, n: usize) !void {
+        const self: *Terminal = @ptrCast(@alignCast(ctx));
+        const frame = try protocol.serialize(self.gpa, .{
+            .terminal_ack = .{ .job_id = self.job_id, .bytes = @intCast(n) },
+        });
+        errdefer self.gpa.free(frame);
+        try self.writer.enqueueOwned(frame);
+    }
+
+    fn destroy(self: *Terminal) void {
+        self.writer.send_queue.disarm(&self.waiter);
+        self.session.deinit();
+        self.gpa.free(self.session.term);
+        self.gpa.destroy(self);
+    }
 };
 
 pub const RemoteAgent = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    env: ?*const std.process.Environ.Map = null,
     /// Writer for printing status messages.
     output: *std.Io.Writer,
     running: std.atomic.Value(bool) = .init(false),
@@ -164,25 +223,10 @@ pub const RemoteAgent = struct {
     pub fn deinit(self: *RemoteAgent) void {
         self.running.store(false, .seq_cst);
         self.stopWorkers();
-        self.pool.cancelWaiter(self);
-        var active = self.active_runners.iterator();
-        while (active.next()) |entry| {
-            entry.value_ptr.*.forceStop();
-            self.pool.release(entry.value_ptr.*);
-        }
-        self.active_runners.clearRetainingCapacity();
-        var it = self.jobs.iterator();
-        while (it.next()) |e| self.destroyJobEntry(e.value_ptr.*);
         self.jobs.deinit(self.gpa);
         // Empty: stopWorkers freed every transfer and its producer
         self.syncs.deinit(self.gpa);
         self.result_queue.close(self.io);
-        while (true) {
-            var pending: [4]Result = undefined;
-            const n = self.result_queue.get(self.io, &pending, 0) catch break;
-            if (n == 0) break;
-            for (pending[0..n]) |*res| res.result.deinit(self.gpa);
-        }
         self.gpa.free(self.result_buffer);
         self.log_queue.deinit(self.gpa);
         self.active_runners.deinit(self.gpa);
@@ -238,7 +282,6 @@ pub const RemoteAgent = struct {
         self.stopWorkers();
         try self.connection.connect(addr);
         errdefer self.connection.close();
-        self.resetJobState();
         self.workers = try Connection.Workers.start(
             self.io,
             self.gpa,
@@ -360,6 +403,7 @@ pub const RemoteAgent = struct {
         self.stopSyncTransfers();
         if (self.workers) |workers| {
             workers.stop(&self.connection);
+            self.resetJobState();
             workers.deinit(self.gpa);
             self.workers = null;
         }
@@ -390,7 +434,6 @@ pub const RemoteAgent = struct {
     fn abortRegistration(self: *RemoteAgent) void {
         self.stopWorkers();
         self.connection.close();
-        self.resetJobState();
     }
 
     /// Handle the parsed message.
@@ -426,6 +469,37 @@ pub const RemoteAgent = struct {
                     self.shutdownSync(m.job_id);
                     self.failDispatch(m.job_id, @errorName(err));
                 },
+            },
+            .terminal_ready => |m| {
+                const entry = self.jobs.get(m.job_id) orelse return;
+                const t = entry.terminal orelse return;
+                const runner = self.active_runners.get(&entry.node) orelse return;
+                if (t.ready) return;
+                if (m.size.rows == 0 or m.size.cols == 0) {
+                    self.releaseJob(.{ .job_id = m.job_id });
+                    return self.failDispatch(m.job_id, "Invalid terminal dimensions");
+                }
+                t.session.size = m.size;
+                t.ready = true;
+                self.startRunner(entry, runner);
+            },
+            .terminal_input => |m| {
+                const t = self.activeTerminal(m.job_id) orelse return;
+                t.session.write(m.data) catch {
+                    self.releaseJob(.{ .job_id = m.job_id });
+                    self.failDispatch(m.job_id, "Terminal input window exceeded");
+                };
+            },
+            .terminal_resize => |m| {
+                const t = self.activeTerminal(m.job_id) orelse return;
+                if (m.size.rows != 0 and m.size.cols != 0) t.session.resize(m.size);
+            },
+            .terminal_ack => |m| {
+                const t = self.activeTerminal(m.job_id) orelse return;
+                if (m.bytes > 0 and m.bytes <= t.outstanding.load(.acquire)) {
+                    _ = t.outstanding.fetchSub(m.bytes, .acq_rel);
+                    t.session.wake();
+                }
             },
             .release_job => |m| self.releaseJob(m),
             .error_msg => |m| {
@@ -744,8 +818,42 @@ pub const RemoteAgent = struct {
         };
     }
 
-    /// Load a dispatched job, create its workspace, and either queue it or
-    /// hold it for its sync.
+    /// Return the active terminal for the job with the given dispatch ID
+    /// if it has one.
+    fn activeTerminal(self: *RemoteAgent, id: u64) ?*Terminal {
+        const entry = self.jobs.get(id) orelse return null;
+        if (!self.active_runners.contains(&entry.node)) return null;
+        const t = entry.terminal orelse return null;
+        return if (t.ready) t else null;
+    }
+
+    /// Create a new PTY terminal for the job using the given config.
+    fn createTerminal(self: *RemoteAgent, id: u64, config: protocol.TerminalConfig) !*Terminal {
+        if (!PtySession.supported) return error.PtyUnsupported;
+        if (config.term.len == 0 or
+            config.term.len > 128 or std.mem.indexOfScalar(u8, config.term, 0) != null)
+            return error.InvalidTerminal;
+        const t = try self.gpa.create(Terminal);
+        errdefer self.gpa.destroy(t);
+        t.* = .{
+            .job_id = id,
+            .gpa = self.gpa,
+            .writer = &self.workers.?.outbox,
+            .waiter = .{ .notify = .{ .ptr = t, .callback = Terminal.writable } },
+            .session = .{
+                .io = self.io,
+                .env = self.env,
+                .term = try self.gpa.dupe(u8, config.term),
+                .size = .{ .rows = 0, .cols = 0 }, // Set by terminal_ready before spawning.
+                .sink = .{ .context = t, .output = Terminal.output, .consumed = Terminal.consumed },
+            },
+        };
+        errdefer self.gpa.free(t.session.term);
+        try t.session.init();
+        return t;
+    }
+
+    /// Load the job and queue it once its workspace is ready.
     fn queueJob(self: *RemoteAgent, msg: protocol.RunJobMsg) !void {
         if (self.jobs.contains(msg.job_id)) return error.JobRunning;
 
@@ -772,12 +880,16 @@ pub const RemoteAgent = struct {
             self.gpa.free(steps);
         }
 
+        const terminal = if (msg.terminal) |c| try self.createTerminal(msg.job_id, c) else null;
+        errdefer if (terminal) |t| t.destroy();
+
         entry.* = .{
             .job = .{ .name = job_name, .steps = steps },
             .node = .{ .ptr = undefined, .id = msg.job_id },
             .task_id = task_id,
             .workspace = ws,
             .retain = msg.retain,
+            .terminal = terminal,
         };
         entry.node.ptr = &entry.job;
         try self.jobs.put(self.gpa, msg.job_id, entry);
@@ -840,6 +952,7 @@ pub const RemoteAgent = struct {
 
     /// Free a dispatched job and its owned fields, including its workspace.
     fn destroyJobEntry(self: *RemoteAgent, entry: *JobEntry) void {
+        if (entry.terminal) |t| t.destroy();
         entry.node.deinit(self.gpa);
         entry.job.deinit(self.gpa);
         self.gpa.free(entry.task_id);
@@ -929,14 +1042,11 @@ pub const RemoteAgent = struct {
         const workers = self.workers orelse {
             self.gpa.free(message);
             log.warn("Failed to queue remote message: connection closed", .{});
-            if (self.running.load(.seq_cst)) self.tryReconnect();
             return;
         };
         workers.outbox.enqueueOwned(message) catch |err| {
             self.gpa.free(message);
             log.warn("Failed to queue remote message: {s}", .{@errorName(err)});
-            if (err == error.Closed and self.running.load(.seq_cst))
-                self.tryReconnect();
         };
     }
 
@@ -992,18 +1102,14 @@ pub const RemoteAgent = struct {
     }
 
     /// Send a job_start message for a job handed to a runner.
-    fn reportJobStart(self: *RemoteAgent, job_id: u64, name: []const u8) void {
+    fn reportJobStart(self: *RemoteAgent, job_id: u64, name: []const u8) !void {
         const msg: protocol.JobStartMsg = .{
             .job_id = job_id,
             .timestamp = std.Io.Clock.real.now(self.io).toMilliseconds(),
         };
-        const payload = protocol.serialize(self.gpa, .{ .job_start = msg }) catch |err| {
-            log.err("Failed to serialize job start for job {x}: {s}", .{
-                job_id, @errorName(err),
-            });
-            return;
-        };
-        self.sendMessageOwned(payload);
+        const payload = try protocol.serialize(self.gpa, .{ .job_start = msg });
+        errdefer self.gpa.free(payload);
+        try self.workers.?.outbox.enqueueOwned(payload);
         self.writeStatus("{s:<12} job='{s}'\n", .{ "job_started", name });
     }
 
@@ -1119,14 +1225,23 @@ pub const RemoteAgent = struct {
             self.pool.release(runner);
             return;
         };
-        self.reportJobStart(node.id, entry.job.name);
+        self.reportJobStart(node.id, entry.job.name) catch |err| {
+            self.pool.release(runner);
+            self.failDispatch(node.id, @errorName(err));
+            self.removeJob(node.id);
+            return;
+        };
         self.active_runners.putAssumeCapacity(node, runner);
+        if (entry.terminal == null) self.startRunner(entry, runner);
+    }
+
+    fn startRunner(self: *RemoteAgent, entry: *JobEntry, runner: *LocalRunner) void {
         runner.runJobWithMode(
             self.gpa,
-            node,
+            &entry.node,
             &self.result_queue,
             &self.log_queue,
-            .piped,
+            if (entry.terminal) |t| .{ .pty = &t.session } else .piped,
             entry.workspace.root(),
             null,
         );
