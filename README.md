@@ -77,19 +77,20 @@ Tasks without a trigger run once and the command exits after all of them have
 finished. If any started task has a trigger, the command keeps running and 
 exits only when interrupted.
 
-Tasks can be executed in either normal mode or attach mode. In normal mode, the 
-job outputs are piped to a log file, and the jobs run in the background. You can 
-view the logs of task runs from the TUI. In attach mode, the attached job's 
-outputs are inherited and displayed on the console. If the attached job is 
-interactive, user input is also forwarded to the command. You can only attach to 
-one job at a time, so `--attach` can only be used when running a single task.
+By default, jobs run in the background and write their output to logs you
+can view in the TUI. Use `--attach` to interact with one job in a single task.
+Omit the job name to select the first job.
 
-You can attach to a job run with `--attach` option:
 ```bash
 ztask run <task> --attach <job_name>
 ```
-If the job name is not specified, the first job of the task will be selected by 
-default.
+
+Local jobs inherit the terminal directly. For a remote job, ztask automatically
+opens a pseudo-terminal on the runner after workspace sync. Remote attach 
+requires Linux on both ends for now.
+
+Attached terminal traffic is excluded from job logs. It travels over the
+existing TCP connection.
 
 The number of runners that can be active simultaneously can be set using the 
 `--runners` option. This determines how many jobs can run in parallel using 
