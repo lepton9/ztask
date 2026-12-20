@@ -31,6 +31,7 @@ pub const DEFAULT_PORT = @import("remote/remote_manager.zig").DEFAULT_PORT;
 pub const DEFAULT_ADDR = @import("remote/remote_manager.zig").DEFAULT_ADDR;
 pub const BASE_RUNNERS_N = 10;
 pub const MAX_RUNNERS_N = 255;
+const DEFAULT_TERM = "xterm-256color";
 
 /// General context needed in the run functions
 pub const RunCtx = struct {
@@ -181,6 +182,7 @@ pub fn runAgent(ctx: RunCtx, options: AgentOptions) !void {
         agent_data_dir,
     );
     defer agent.deinit();
+    agent.env = ctx.env;
     agent.requested_compression = options.compression;
     const address: std.Io.net.IpAddress = try .parseIp4(
         options.connect.addr,
@@ -304,6 +306,8 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     const events = try task_manager.subscribeEvents();
     defer events.deinit();
 
+    task_manager.remote_manager.term = ctx.env.get("TERM") orelse DEFAULT_TERM;
+
     // Resolve all the selected tasks
     var selected: std.ArrayList(SelectedTask) =
         try .initCapacity(gpa, options.tasks.len);
@@ -362,6 +366,17 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
             ) catch {};
             start_failed = true;
             continue;
+        }
+
+        // Validate pty terminal support in attached mode
+        if (options.attach_job) |attach| {
+            for (task.jobs.values(), 0..) |job, i| {
+                const matches = switch (attach) {
+                    .first => i == 0,
+                    .name => |name| std.mem.eql(u8, name, job.name),
+                };
+                if (matches and job.run_on == .remote) try @import("terminal/Console.zig").validate();
+            }
         }
 
         // Skip tasks that are already selected
@@ -516,8 +531,10 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         } else {
             // Block until the next event arrives, then drain the rest
             const event = events.next() orelse break;
-            try handleRunEvent(gpa, event, out, selected.items, options.verbose);
-            try drainRunEvents(gpa, events, out, selected.items, options.verbose);
+            const verbose = options.verbose and
+                !task_manager.remote_manager.terminal_active.load(.acquire);
+            try handleRunEvent(gpa, event, out, selected.items, verbose);
+            try drainRunEvents(gpa, events, out, selected.items, verbose);
         }
         try out.flush();
     }
@@ -627,7 +644,7 @@ fn handleRunEvent(
         },
         .err => |e| {
             defer if (e.msg) |m| gpa.free(m);
-            if (!verbose) return;
+            if (!verbose and e.err != error.TerminalFailed) return;
             try out.print("{s:<12} scope={s} ({s})\n", .{
                 "error",
                 @tagName(e.scope),

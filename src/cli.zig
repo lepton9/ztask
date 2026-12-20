@@ -601,6 +601,8 @@ fn cmdRunFn(ptr: *anyopaque) !void {
             ),
             error.TaskExists => ctx.fatal("Another task exists with the same ID", .{}),
             error.TaskStartFailed => ctx.fatal("Some tasks failed to run", .{}),
+            error.ConsoleUnsupported => ctx.fatal("Remote --attach is unavailable on this platform", .{}),
+            error.ConsoleRequiresTerminal => ctx.fatal("Remote --attach requires stdin and stdout on the same terminal", .{}),
             error.UnknownAttachJob => {
                 const attach_name = if (opts.attach_job) |a| a.name else "";
                 ctx.fatal("Unknown job to attach to '{s}'", .{attach_name});

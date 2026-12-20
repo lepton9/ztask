@@ -875,6 +875,14 @@ pub const TaskManager = struct {
             .job_finished => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
                 const node = sched.remoteJobNode(e.dispatch_id) orelse return;
+                if (!e.success) if (sched.attach_job) |name| {
+                    if (std.mem.eql(u8, node.ptr.name, name)) self.emitErrorFmt(
+                        .remote_manager,
+                        error.TerminalFailed,
+                        "Remote job '{s}' failed ({s})",
+                        .{ name, e.result.msg orelse "unknown error" },
+                    );
+                };
                 try queueSchedulerLog(self, sched, .{
                     .job_finished = .{
                         .job_id = node.id,

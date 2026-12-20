@@ -523,13 +523,14 @@ pub const Scheduler = struct {
             };
         defer if (store) |path| self.gpa.free(path);
 
-        const dispatch_id = self.remote_manager.pushDispatch(
+        const dispatch_id = self.remote_manager.pushDispatchWithMode(
             self.task_meta.task_id,
             node.ptr.name,
             node.ptr.run_on.remote,
             node.ptr.steps,
             sync_spec,
             if (store) |path| .{ .specs = node.ptr.artifacts, .store = path } else null,
+            if (self.attach_job) |name| std.mem.eql(u8, name, node.ptr.name) else false,
         ) catch |err| {
             log.warn(
                 "Failed to queue remote dispatch of job '{s}': {s}",
