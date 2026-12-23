@@ -1077,7 +1077,7 @@ pub const TaskManager = struct {
 
         const diagnostics = options.diagnostics;
 
-        const task = try self.loadTask(task_id, diagnostics);
+        const task = try self.loadTask(task_id, .{ .diagnostics = diagnostics });
         var unload_on_error = true;
         errdefer if (unload_on_error) self.unloadTask(task) catch {};
 
@@ -1142,20 +1142,38 @@ pub const TaskManager = struct {
         self.signalWork();
     }
 
+    pub const LoadOptions = struct {
+        caller_cwd: ?[]const u8 = null,
+        diagnostics: ?*GenericDiagnostics = null,
+
+        fn validate(self: LoadOptions) !void {
+            if (self.caller_cwd) |cwd| {
+                if (!std.fs.path.isAbsolute(cwd)) return error.InvalidCallerCwd;
+            }
+        }
+    };
+
     /// Load a task from file path or create the meta file.
     pub fn loadOrCreateWithPath(
         self: *TaskManager,
         file_path: []const u8,
-        diagnostics: ?*GenericDiagnostics,
+        options: LoadOptions,
     ) !*Task {
+        try options.validate();
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const cwd = std.Io.Dir.cwd();
-        const real_path = try cwd.realPathFileAlloc(self.io, file_path, self.gpa);
+        const joined = if (options.caller_cwd != null and !std.fs.path.isAbsolute(file_path))
+            try std.fs.path.join(self.gpa, &.{ options.caller_cwd.?, file_path })
+        else
+            null;
+        defer if (joined) |path| self.gpa.free(path);
+        const real_path = try cwd.realPathFileAlloc(self.io, joined orelse file_path, self.gpa);
         defer self.gpa.free(real_path);
         const meta = self.datastore.findTaskMetaPath(real_path) orelse blk: {
             const added = try self.datastore.addTask(self.gpa, real_path, .{
-                .diagnostics = diagnostics,
+                .diagnostics = options.diagnostics,
+                .caller_cwd = options.caller_cwd,
             });
             // Warm the run history cache for the new task
             if (self.prefetch_enabled) {
@@ -1164,7 +1182,7 @@ pub const TaskManager = struct {
             }
             break :blk added;
         };
-        return self.loadTask(meta.id, diagnostics);
+        return self.loadTask(meta.id, options);
     }
 
     /// Adopt ownership of a parsed task and load it into memory.
@@ -1185,43 +1203,54 @@ pub const TaskManager = struct {
     pub fn loadTaskWithId(
         self: *TaskManager,
         task_id: []const u8,
-        diagnostics: ?*GenericDiagnostics,
+        options: LoadOptions,
     ) !*Task {
+        try options.validate();
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        return self.loadTask(task_id, diagnostics);
+        return self.loadTask(task_id, options);
     }
 
     /// Parse task file and load the task to memory
     fn loadTask(
         self: *TaskManager,
         task_id: []const u8,
-        diagnostics: ?*GenericDiagnostics,
+        options: LoadOptions,
     ) !*Task {
-        return self.loaded_tasks.get(task_id) orelse blk: {
-            var parse_diag: ?ParseDiag = if (diagnostics != null) .{} else null;
-            defer if (parse_diag) |*d| d.deinit(self.gpa);
-            const pd: ?*ParseDiag = if (parse_diag) |*pd| pd else null;
-
-            const task = self.datastore.loadTask(self.gpa, task_id, pd) catch |err| {
-                const d = diagnostics orelse return err;
-                try d.extractParseError(self.gpa, pd);
-                return err;
-            } orelse return error.TaskNotFound;
-
-            const id = task.id.fmt();
-            try self.loaded_tasks.put(self.gpa, id, task);
-
-            if (task.file_path) |path| {
-                try self.datastore.updateTaskMeta(self.gpa, id, .{
-                    .id = id,
-                    .name = task.name,
-                    .file_path = path,
-                });
-                self.tasks_changed.store(true, .seq_cst);
+        const diagnostics = options.diagnostics;
+        if (self.loaded_tasks.get(task_id)) |loaded| {
+            // A loaded task can already own watches or be running.
+            if (options.caller_cwd) |caller| {
+                const expected = try task_zig.resolveCwd(self.io, self.gpa, loaded.cwd, caller);
+                defer self.gpa.free(expected);
+                if (!std.mem.eql(u8, expected, loaded.workingDir() orelse ""))
+                    return error.TaskCwdConflict;
             }
-            break :blk task;
-        };
+            return loaded;
+        }
+
+        var parse_diag: ?ParseDiag = if (diagnostics != null) .{} else null;
+        defer if (parse_diag) |*d| d.deinit(self.gpa);
+        const pd: ?*ParseDiag = if (parse_diag) |*pd| pd else null;
+
+        const task = self.datastore.loadTask(self.gpa, task_id, options.caller_cwd, pd) catch |err| {
+            const d = diagnostics orelse return err;
+            try d.extractParseError(self.gpa, pd);
+            return err;
+        } orelse return error.TaskNotFound;
+
+        const id = task.id.fmt();
+        try self.loaded_tasks.put(self.gpa, id, task);
+
+        if (task.file_path) |path| {
+            try self.datastore.updateTaskMeta(self.gpa, id, .{
+                .id = id,
+                .name = task.name,
+                .file_path = path,
+            });
+            self.tasks_changed.store(true, .seq_cst);
+        }
+        return task;
     }
 
     /// Delete a task with the given `task_id`.

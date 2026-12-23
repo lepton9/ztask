@@ -1016,10 +1016,11 @@ pub const DataStore = struct {
         self: *DataStore,
         gpa: std.mem.Allocator,
         task_id: []const u8,
+        caller_cwd: ?[]const u8,
         diagnostics: ?*parse.ParseDiag,
     ) !?*task.Task {
         const meta = self.tasks.get(task_id) orelse return null;
-        return parse.loadTaskDiag(self.io, gpa, meta.file_path, diagnostics);
+        return parse.loadTaskAt(self.io, gpa, meta.file_path, caller_cwd, diagnostics);
     }
 
     const TaskCreateOptions = struct {
@@ -1107,6 +1108,7 @@ pub const DataStore = struct {
     }
 
     pub const TaskAddOptions = struct {
+        caller_cwd: ?[]const u8 = null,
         /// Add all tasks recursively in the directory.
         /// If the path is a directory.
         recursive: bool = false,
@@ -1132,7 +1134,7 @@ pub const DataStore = struct {
         defer if (parse_diag) |*d| d.deinit(gpa);
         const pd: ?*ParseDiag = if (parse_diag) |*pd| pd else null;
 
-        const parsed = parse.loadTaskDiag(self.io, gpa, path, pd) catch |err| {
+        const parsed = parse.loadTaskAt(self.io, gpa, path, options.caller_cwd, pd) catch |err| {
             const d = options.diagnostics orelse return err;
             try d.extractParseErrorPrefix(gpa, pd, "{s}", .{path});
             return err;

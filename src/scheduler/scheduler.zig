@@ -480,7 +480,7 @@ pub const Scheduler = struct {
             &self.result_queue,
             &self.log_queue,
             exec_mode,
-            self.task.cwd,
+            self.task.workingDir(),
             self.work_notify,
         );
     }
@@ -496,7 +496,7 @@ pub const Scheduler = struct {
         sync_spec = resolveSyncSpec(
             self.io,
             self.gpa,
-            self.task.cwd,
+            self.task.workingDir(),
             node.ptr.sync orelse self.task.sync,
         ) catch |err| {
             log.warn(
@@ -989,7 +989,7 @@ pub const Scheduler = struct {
         const workspace = task_zig.normalizePath(
             self.io,
             self.gpa,
-            self.task.cwd orelse ".",
+            self.task.workingDir() orelse ".",
             .{},
         ) catch |err| {
             log.warn(

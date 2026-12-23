@@ -11,7 +11,7 @@ pub const TaskSelect = union(enum) {
 };
 
 pub const Options = struct {
-    /// Absolute caller directory for relative task files and temporary watches.
+    /// Absolute caller directory for relative task files, YAML cwd and temporary watches.
     cwd: ?[]const u8 = null,
     triggers: []const temp_triggers.TempTrigger = &.{},
     no_remote: bool = false,
@@ -57,16 +57,18 @@ pub fn resolve(
     options: Options,
 ) !Resolution {
     if (options.context) |ctx| ctx.* = .{};
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const caller = options.cwd orelse blk: {
+        const n = std.Io.Dir.cwd().realPathFile(tm.io, ".", &buf) catch return error.CwdUnavailable;
+        break :blk buf[0..n];
+    };
+    const load_options: manager.TaskManager.LoadOptions = .{
+        .caller_cwd = caller,
+        .diagnostics = options.diagnostics,
+    };
     const task = switch (select) {
-        .id => |id| try tm.loadTaskWithId(id, options.diagnostics),
-        .path => |path| blk: {
-            if (options.cwd != null and !std.fs.path.isAbsolute(path)) {
-                const joined = try std.fs.path.join(tm.gpa, &.{ options.cwd.?, path });
-                defer tm.gpa.free(joined);
-                break :blk try tm.loadOrCreateWithPath(joined, options.diagnostics);
-            }
-            break :blk try tm.loadOrCreateWithPath(path, options.diagnostics);
-        },
+        .id => |id| try tm.loadTaskWithId(id, load_options),
+        .path => |path| try tm.loadOrCreateWithPath(path, load_options),
     };
     if (options.context) |ctx| ctx.task_name = task.name;
     if (find(previous, task.id.value) != null) return .{ .duplicate = task.name };
@@ -81,7 +83,7 @@ pub fn resolve(
     else
         null;
     try temp_triggers.apply(tm.io, tm.gpa, task, options.triggers, .{
-        .cwd = options.cwd,
+        .cwd = caller,
         .diagnostic = if (options.context) |ctx| &ctx.trigger else null,
     });
 
@@ -107,13 +109,17 @@ test "resolve relative path and skip the same ID before applying triggers twice"
     const tm = try manager.TaskManager.initWithOptions(env.io, env.gpa, 1, .{ .data_dir = env.data_dir });
     defer tm.deinit();
 
+    try testing.expectError(error.InvalidCallerCwd, tm.loadOrCreateWithPath(path, .{ .caller_cwd = "." }));
     const options: Options = .{ .cwd = env.path, .triggers = &.{.{ .watch = "." }} };
     const first = (try resolve(tm, .{ .path = "local.yml" }, &.{}, options)).selected;
     try testing.expectEqualStrings("local-task", first.id.fmt());
+    try testing.expectError(error.InvalidCallerCwd, tm.loadTaskWithId(first.id.fmt(), .{ .caller_cwd = "." }));
     try testing.expect(first.has_trigger and !first.has_remote_jobs);
     const duplicate = try resolve(tm, .{ .id = first.id.fmt() }, &.{first}, options);
     try testing.expectEqualStrings("Local", duplicate.duplicate);
-    const task = try tm.loadTaskWithId(first.id.fmt(), null);
+    const task = try tm.loadTaskWithId(first.id.fmt(), .{});
+    try testing.expect(task.cwd == null);
+    try testing.expectEqualStrings(env.path, task.workingDir().?);
     try testing.expectEqual(1, task.triggers.items.len);
     try testing.expectEqualStrings(env.path, task.triggers.items[0].watch.path);
 }
@@ -171,5 +177,46 @@ test "resolution recovers after missing IDs and invalid triggers" {
     const valid = (try resolve(tm, .{ .path = path }, &.{}, .{ .context = &ctx })).selected;
     try testing.expect(ctx.trigger == .none);
     try testing.expect(!valid.has_trigger);
-    try testing.expectEqualStrings((try tm.loadTaskWithId(valid.id.fmt(), null)).id.fmt(), valid.id.fmt());
+    try testing.expectEqualStrings((try tm.loadTaskWithId(valid.id.fmt(), .{})).id.fmt(), valid.id.fmt());
+}
+
+test "local job runs in the caller's relative YAML cwd" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var env = try TestEnv.init();
+    defer env.deinit();
+    try env.dir.createDirPath(env.io, "work");
+    const path = try env.createTaskFile("job.yml",
+        \\name: Local
+        \\id: job
+        \\cwd: work
+        \\jobs:
+        \\  run:
+        \\    steps:
+        \\      - command: "touch caller-cwd-marker"
+    );
+    defer env.gpa.free(path);
+    const tm = try manager.TaskManager.initWithOptions(env.io, env.gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    _ = try resolve(tm, .{ .path = "job.yml" }, &.{}, .{ .cwd = env.path });
+    try tm.startWithOptions(.{ .remote = false });
+    try tm.beginTask("job", .{});
+    try tm.waitUntilIdle(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    _ = try env.dir.statFile(env.io, "work/caller-cwd-marker", .{});
+}
+
+test "absolute YAML cwd stays independent of the caller" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+    try env.dir.createDirPath(env.io, "caller");
+    const caller = try env.dir.realPathFileAlloc(env.io, "caller", env.gpa);
+    defer env.gpa.free(caller);
+    const yaml = try std.fmt.allocPrint(env.gpa, "name: Absolute\ncwd: '{s}'\n", .{env.path});
+    defer env.gpa.free(yaml);
+    const path = try env.createTaskFile("absolute.yml", yaml);
+    defer env.gpa.free(path);
+    const tm = try manager.TaskManager.initWithOptions(env.io, env.gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    const task = try tm.loadOrCreateWithPath(path, .{ .caller_cwd = caller });
+    try testing.expectEqualStrings(env.path, task.cwd.?);
+    try testing.expectEqualStrings(env.path, task.workingDir().?);
 }

@@ -53,17 +53,12 @@ pub fn apply(
         staged.deinit(gpa);
     }
 
-    // Keep symlinks intact until the watch path (including any "..") is joined.
-    const joined_cwd = if (task.cwd) |cwd| blk: {
-        if (std.fs.path.isAbsolute(cwd)) break :blk null;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const caller = options.cwd orelse
-            buf[0 .. std.Io.Dir.cwd().realPathFile(io, ".", &buf) catch
-                return error.CwdUnavailable];
-        break :blk try std.fs.path.join(gpa, &.{ caller, cwd });
-    } else null;
-    defer if (joined_cwd) |path| gpa.free(path);
-    const base = joined_cwd orelse task.cwd orelse options.cwd;
+    const fallback = if (task.effective_cwd == null)
+        try task_types.resolveCwd(io, gpa, task.cwd, options.cwd)
+    else
+        null;
+    defer if (fallback) |path| gpa.free(path);
+    const base = task.effective_cwd orelse fallback;
     for (task.triggers.items) |existing| {
         staged.appendAssumeCapacity(switch (existing) {
             .watch => |watch| .{ .watch = try watch.resolve(io, gpa, base) },

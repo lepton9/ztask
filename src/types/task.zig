@@ -8,8 +8,10 @@ pub const Task = struct {
     id: Id = .{},
     /// Name of the task.
     name: []const u8,
-    /// Current working directory for the task run.
+    /// Original YAML value, retained for serialization.
     cwd: ?[]const u8 = null,
+    /// Absolute directory captured at load time.
+    effective_cwd: ?[]const u8 = null,
     /// Task-level workspace sync spec for remote jobs.
     sync: ?SyncSpec = null,
     /// Path of the task file for this task.
@@ -34,6 +36,7 @@ pub const Task = struct {
         self.jobs.deinit(gpa);
 
         if (self.cwd) |path| gpa.free(path);
+        if (self.effective_cwd) |path| gpa.free(path);
         if (self.file_path) |path| gpa.free(path);
         if (self.sync) |s| s.deinit(gpa);
         for (self.triggers.items) |trigger| trigger.deinit(gpa);
@@ -65,15 +68,15 @@ pub const Task = struct {
         gop.value_ptr.* = job;
     }
 
-    /// Resolve the watch trigger paths to absolute paths.
-    ///
-    /// A path resolves against the task `cwd`, or against the current
-    /// working directory when the task has none. Does nothing for
-    /// triggers that are not of type `watch`.
+    pub fn workingDir(self: *const Task) ?[]const u8 {
+        return self.effective_cwd orelse self.cwd;
+    }
+
+    /// Resolve task-defined watches against the execution directory.
     pub fn resolveWatchPaths(self: *Task, io: std.Io, gpa: std.mem.Allocator) !void {
         for (self.triggers.items) |*t| {
             if (t.* != .watch) continue;
-            const resolved = try t.watch.resolve(io, gpa, self.cwd);
+            const resolved = try t.watch.resolve(io, gpa, self.workingDir());
             gpa.free(t.watch.path);
             t.watch = resolved;
         }
@@ -367,6 +370,26 @@ pub const Trigger = union(enum) {
         }
     }
 };
+
+/// Build the execution directory without following symlinks.
+/// The caller owns the returned absolute path.
+pub fn resolveCwd(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    declared: ?[]const u8,
+    caller: ?[]const u8,
+) ![]u8 {
+    if (declared) |path| {
+        if (std.fs.path.isAbsolute(path)) return gpa.dupe(u8, path);
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = caller orelse blk: {
+        const n = std.Io.Dir.cwd().realPathFile(io, ".", &buf) catch return error.CwdUnavailable;
+        break :blk buf[0..n];
+    };
+    if (!std.fs.path.isAbsolute(base)) return error.InvalidCallerCwd;
+    return if (declared) |path| std.fs.path.join(gpa, &.{ base, path }) else gpa.dupe(u8, base);
+}
 
 pub const NormalizePathOptions = struct {
     /// Directory that relative paths resolve against. Defaults to the

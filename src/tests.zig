@@ -1952,7 +1952,7 @@ test "manager_run_history_prefetch" {
     });
     defer task_manager.deinit();
 
-    const task = try task_manager.loadOrCreateWithPath(task_path, null);
+    const task = try task_manager.loadOrCreateWithPath(task_path, .{});
     const task_id = try gpa.dupe(u8, task.id.fmt());
     defer gpa.free(task_id);
 
@@ -2030,7 +2030,7 @@ test "manager_no_prefetch_by_default" {
     });
     defer task_manager.deinit();
 
-    const task = try task_manager.loadOrCreateWithPath(task_path, null);
+    const task = try task_manager.loadOrCreateWithPath(task_path, .{});
     const task_id = try gpa.dupe(u8, task.id.fmt());
     defer gpa.free(task_id);
 
@@ -2072,7 +2072,7 @@ test "manager_last_finished_run" {
     });
     defer task_manager.deinit();
 
-    const task = try task_manager.loadOrCreateWithPath(task_path, null);
+    const task = try task_manager.loadOrCreateWithPath(task_path, .{});
     const task_id = try gpa.dupe(u8, task.id.fmt());
     defer gpa.free(task_id);
 
@@ -2554,8 +2554,8 @@ test "apply_edited_task" {
     defer task_manager.deinit();
     try task_manager.start();
 
-    _ = try task_manager.loadOrCreateWithPath(path, null);
-    _ = try task_manager.loadOrCreateWithPath(triggered_path, null);
+    _ = try task_manager.loadOrCreateWithPath(path, .{});
+    _ = try task_manager.loadOrCreateWithPath(triggered_path, .{});
 
     // The task file path is found with the task ID
     const stored_path = (try task_manager.getTaskFilePath("501")).?;
@@ -2673,7 +2673,7 @@ test "remote workspace sync phases keep dependent jobs waiting for the pull" {
     const task_file = try env.createTaskFile("sync-phases.yml", source);
     defer gpa.free(task_file);
     const task_id = "sync-phases";
-    _ = try tm.loadOrCreateWithPath(task_file, null);
+    _ = try tm.loadOrCreateWithPath(task_file, .{});
     try tm.beginTask(task_id, .{});
 
     const push = try conn.readMsg(.sync_begin);
@@ -2786,7 +2786,7 @@ test "retrigger refreshes a finalizing task list entry" {
     const task_file = try env.createTaskFile("retrigger.yml", source);
     defer gpa.free(task_file);
     const task_id = "retrigger";
-    _ = try tm.loadOrCreateWithPath(task_file, null);
+    _ = try tm.loadOrCreateWithPath(task_file, .{});
     try tm.beginTask(task_id, .{ .retrigger = true });
     defer tm.stopTask(task_id) catch {};
 
@@ -2901,7 +2901,7 @@ test "remote artifacts publish with and without workspace sync" {
         defer gpa.free(filename);
         const task_file = try env.createTaskFile(filename, source);
         defer gpa.free(task_file);
-        _ = try task_manager.loadOrCreateWithPath(task_file, null);
+        _ = try task_manager.loadOrCreateWithPath(task_file, .{});
         try task_manager.beginTask(scenario.id, .{});
         try task_manager.waitUntilIdle(idle_timeout);
         try testutil.waitAgentIdle(io, agent);
@@ -3074,6 +3074,6 @@ test "examples" {
         });
         defer gpa.free(task_path);
 
-        _ = try task_manager.loadOrCreateWithPath(task_path, null);
+        _ = try task_manager.loadOrCreateWithPath(task_path, .{});
     }
 }

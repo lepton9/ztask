@@ -358,6 +358,7 @@ fn firstUnknownField(
 
 fn parseTask(
     cx: ParseCtx,
+    caller_cwd: ?[]const u8,
     map: yaml.Yaml.Map,
 ) (ParseError || error{OutOfMemory})!*Task {
     try rejectUnknown(cx, map, VALID_TASK_FIELDS, ParseError.InvalidFieldName);
@@ -376,7 +377,12 @@ fn parseTask(
         break :blk try parseStringFieldDiag(id, cx.at("id"));
     };
 
-    const cwd_maybe: ?[]const u8 = try parseTaskCwd(cx, map);
+    const cwd_maybe = if (map.get("cwd")) |nv| blk: {
+        const field = cx.at("cwd");
+        break :blk try parseStringFieldDiag(try requireScalar(field, nv), field);
+    } else null;
+    const effective_cwd = try resolveTaskCwd(cx.at("cwd"), cwd_maybe, caller_cwd);
+    errdefer cx.gpa.free(effective_cwd);
 
     // Task-level sync spec
     const task_sync: ?task.SyncSpec = blk: {
@@ -416,6 +422,7 @@ fn parseTask(
         );
     };
     t.cwd = if (cwd_maybe) |cwd| try cx.gpa.dupe(u8, cwd) else null;
+    t.effective_cwd = effective_cwd;
     t.sync = task_sync;
     t.triggers = triggers;
     t.jobs = jobs;
@@ -563,15 +570,16 @@ fn parseWatchSpec(
     return .{ .path = try gpa.dupe(u8, path_str), .recursive = recursive };
 }
 
-/// Parse task working directory and check if it's a directory.
-fn parseTaskCwd(cx: ParseCtx, map: yaml.Yaml.Map) !?[]const u8 {
-    const nv = map.get("cwd") orelse return null;
-    const cx_cwd = cx.at("cwd");
-
-    const cwd = try requireScalar(cx_cwd, nv);
-    const path = try parseStringFieldDiag(cwd, cx_cwd);
-
-    const stat = std.Io.Dir.cwd().statFile(cx.io, path, .{}) catch |err| {
+/// Validate the execution directory while reporting the user-supplied path.
+fn resolveTaskCwd(cx_cwd: ParseCtx, declared: ?[]const u8, caller: ?[]const u8) ![]u8 {
+    const resolved = task.resolveCwd(cx_cwd.io, cx_cwd.gpa, declared, caller) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return cx_cwd.fail(ParseError.InvalidTaskCwd, null, "Invalid caller working directory"),
+    };
+    errdefer cx_cwd.gpa.free(resolved);
+    if (declared == null and caller == null) return resolved;
+    const path = declared orelse resolved;
+    const stat = std.Io.Dir.cwd().statFile(cx_cwd.io, resolved, .{}) catch |err| {
         if (err == error.FileNotFound) {
             const fmt = "Working directory path not found: {s}";
             return cx_cwd.failf(ParseError.CwdNotFound, null, fmt, .{path});
@@ -584,7 +592,7 @@ fn parseTaskCwd(cx: ParseCtx, map: yaml.Yaml.Map) !?[]const u8 {
         const fmt = "Task working directory must be a directory: {s}";
         return cx_cwd.failf(ParseError.CwdNotDirectory, null, fmt, .{path});
     }
-    return path;
+    return resolved;
 }
 
 /// Parse a `sync` configuration block.
@@ -1189,6 +1197,16 @@ pub fn parseTaskBufferDiag(
     buf: []const u8,
     diag: ?*ParseDiag,
 ) (ParseError || error{OutOfMemory})!*Task {
+    return parseTaskBufferAt(io, gpa, buf, null, diag);
+}
+
+fn parseTaskBufferAt(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    buf: []const u8,
+    caller_cwd: ?[]const u8,
+    diag: ?*ParseDiag,
+) (ParseError || error{OutOfMemory})!*Task {
     const cx = ParseCtx.init(io, gpa, diag);
     var yaml_parser: yaml.Yaml = .{ .source = buf };
     defer yaml_parser.deinit(gpa);
@@ -1223,7 +1241,7 @@ pub fn parseTaskBufferDiag(
         return cx.fail(ParseError.EmptyTaskFile, null, "Empty task file");
     }
     const map = values[0].map;
-    return parseTask(cx, map);
+    return parseTask(cx, caller_cwd, map);
 }
 
 pub fn parseTaskBuffer(io: std.Io, gpa: std.mem.Allocator, buf: []const u8) !*Task {
@@ -1261,10 +1279,22 @@ pub fn loadTaskDiag(
     path: []const u8,
     diag: ?*ParseDiag,
 ) !*Task {
+    return loadTaskAt(io, gpa, path, null, diag);
+}
+
+/// Load a task file using caller_cwd as the base for its working directory.
+pub fn loadTaskAt(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    caller_cwd: ?[]const u8,
+    diag: ?*ParseDiag,
+) !*Task {
     const cwd = std.Io.Dir.cwd();
     const yaml_file = try cwd.readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(yaml_file);
-    const t = try parseTaskBufferDiag(io, gpa, yaml_file, diag);
+    const t = try parseTaskBufferAt(io, gpa, yaml_file, caller_cwd, diag);
+    errdefer t.deinit(gpa);
     var real_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const real_n = try cwd.realPathFile(io, path, &real_path_buf);
     t.file_path = try gpa.dupe(u8, real_path_buf[0..real_n]);
