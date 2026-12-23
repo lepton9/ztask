@@ -1,7 +1,7 @@
 const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
 const AttachedTerminal = @import("AttachedTerminal.zig");
-const Console = @import("../terminal/Console.zig");
+const Terminal = @import("../terminal/Terminal.zig");
 const protocol = @import("protocol.zig");
 const compression = @import("compression.zig");
 const sync = @import("sync.zig");
@@ -399,10 +399,10 @@ pub const RemoteManager = struct {
     event_sink: ?EventSink = null,
     agent_count: std.atomic.Value(usize) = .init(0),
 
-    term: []const u8 = "xterm-256color",
+    endpoint: ?Terminal = null,
     terminal: ?AttachedTerminal = null,
-    /// Published under mutex only while blocked in console.wait.
-    waiting_console: ?*Console = null,
+    /// Published under mutex only while blocked in terminal.wait.
+    waiting_terminal: ?Terminal = null,
     /// Is a terminal for running a job active and in the foreground.
     terminal_active: std.atomic.Value(bool) = .init(false),
 
@@ -519,7 +519,7 @@ pub const RemoteManager = struct {
         const self: *RemoteManager = @ptrCast(@alignCast(opq));
         self.mutex.lockUncancelable(self.io);
         self.work_pending.store(true, .seq_cst);
-        if (self.waiting_console) |console| console.wake() else self.cond.signal(self.io);
+        if (self.waiting_terminal) |endpoint| endpoint.wake() else self.cond.signal(self.io);
         self.mutex.unlock(self.io);
     }
 
@@ -624,6 +624,7 @@ pub const RemoteManager = struct {
         artifact_pull: ?ArtifactPull,
         attached: bool,
     ) !u64 {
+        if (attached and self.endpoint == null) return error.TerminalUnavailable;
         const dispatch_id = self.next_dispatch_id.fetchAdd(1, .monotonic);
 
         const sync_s: ?SyncSpec = if (sync_spec) |s| blk: {
@@ -644,7 +645,7 @@ pub const RemoteManager = struct {
             .workspace = if (sync_s) |s| s.mode else .none,
             .sync = if (sync_s) |s| s.direction else null,
             .retain = retain,
-            .terminal = if (attached) .{ .term = self.term } else null,
+            .terminal = if (attached) .{ .term = self.endpoint.?.term } else null,
             .steps = .fromSlice(steps),
         } });
         errdefer self.gpa.free(run_job_payload);
@@ -824,7 +825,7 @@ pub const RemoteManager = struct {
         t.pump(&agent.workers.outbox) catch |err|
             return self.failTerminal(agent, t.job_id, err);
 
-        // Restore the console only after the last output has drained.
+        // Close the terminal only after the last output has drained.
         if (t.buffer.len == 0) {
             const msg = t.finish orelse return;
             t.finish = null;
@@ -865,6 +866,11 @@ pub const RemoteManager = struct {
                         self.gpa,
                         m.job_id,
                         &agent.workers.outbox,
+                        self.endpoint orelse return self.failTerminal(
+                            agent,
+                            m.job_id,
+                            error.TerminalUnavailable,
+                        ),
                     ) catch |err| return self.failTerminal(agent, m.job_id, err);
                     self.terminal_active.store(true, .release);
                 }
@@ -1309,17 +1315,17 @@ pub const RemoteManager = struct {
         while (self.running.load(.seq_cst) and !self.work_pending.swap(false, .seq_cst)) {
             const wait_ms = self.waitTimeoutMs();
 
-            // Publish the console before unlocking so wake() can interrupt the poll.
+            // Publish the terminal before unlocking so wake() can interrupt the poll.
             if (self.terminal) |*t| {
                 const poll_ms: i32 = if (wait_ms) |ms|
                     @intCast(@min(ms, std.math.maxInt(i32)))
                 else
                     -1;
-                self.waiting_console = &t.console;
+                self.waiting_terminal = t.terminal;
                 self.mutex.unlock(self.io);
                 defer {
                     self.mutex.lockUncancelable(self.io);
-                    self.waiting_console = null;
+                    self.waiting_terminal = null;
                 }
                 return t.wait(poll_ms);
             }

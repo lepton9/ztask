@@ -210,6 +210,8 @@ pub const TaskManager = struct {
     pub const EventHub = event_hub.EventHub(Event);
 
     pub const StartOptions = struct {
+        /// Borrowed until shutdown. Required only for remote attached jobs.
+        terminal: ?@import("terminal/Terminal.zig") = null,
         /// Listen address for the remote manager.
         listen_addr: []const u8 = remotemanager.DEFAULT_ADDR,
         /// Listen port for the remote manager.
@@ -480,6 +482,11 @@ pub const TaskManager = struct {
         };
     }
 
+    /// True while the remote attachment owns the foreground terminal.
+    pub fn terminalActive(self: *const TaskManager) bool {
+        return self.remote_manager.terminal_active.load(.acquire);
+    }
+
     /// Start task manager thread.
     pub fn start(self: *TaskManager) !void {
         return self.startWithOptions(.{});
@@ -497,11 +504,19 @@ pub const TaskManager = struct {
         }
 
         try self.watcher.start();
+        errdefer {
+            // A failed manager thread spawn must not leave the remote worker
+            // using a terminal whose owner can now go out of scope.
+            self.remote_manager.stop();
+            self.remote_manager.endpoint = null;
+            self.watcher.stop() catch {};
+        }
         if (options.remote) {
             const addr: std.Io.net.IpAddress = try .parseIp4(
                 options.listen_addr,
                 options.listen_port,
             );
+            self.remote_manager.endpoint = options.terminal;
             try self.remote_manager.start(addr);
         }
         self.thread = try std.Thread.spawn(.{}, run, .{self});
@@ -577,6 +592,7 @@ pub const TaskManager = struct {
         self.remote_manager.stop();
         if (self.thread) |t| t.join();
         self.thread = null;
+        self.remote_manager.endpoint = null;
     }
 
     /// End all running schedulers

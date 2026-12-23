@@ -18,6 +18,7 @@ const tui_input = @import("tui/input.zig");
 const InputLoop = tui_input.InputLoop;
 const RemoteAgent = remote_agent.RemoteAgent;
 const TaskManager = manager.TaskManager;
+const Console = @import("terminal/Console.zig");
 const GenericDiagnostics = @import("diagnostics.zig").GenericDiagnostics;
 const human = @import("types/human.zig");
 const editor = @import("editor.zig");
@@ -261,6 +262,10 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     if (options.tasks.len == 0) return error.NoTaskFileGiven;
     const single = options.tasks.len == 1;
 
+    // The manager borrows the endpoint. Raw mode begins only at job_start.
+    var console: Console = .{};
+    var remote_attach = false;
+
     const task_manager: *TaskManager =
         try .initWithOptions(io, gpa, options.runners_n, .{
             .data_dir = ctx.data_dir,
@@ -268,8 +273,6 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     defer task_manager.deinit();
     const events = try task_manager.subscribeEvents();
     defer events.deinit();
-
-    task_manager.remote_manager.term = ctx.env.get("TERM") orelse DEFAULT_TERM;
 
     // Resolve all the selected tasks
     var selected: std.ArrayList(SelectedTask) =
@@ -320,7 +323,10 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
                 fmtWrite(io, "Task '{s}' is already selected\n", .{name}) catch {};
             },
             .selected => |task| {
-                if (task.remote_attach) try @import("terminal/Console.zig").validate();
+                if (task.remote_attach) {
+                    try Console.validate();
+                    remote_attach = true;
+                }
                 if (task.has_remote_jobs) any_remote_jobs = true;
                 selected.appendAssumeCapacity(task);
             },
@@ -400,6 +406,10 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         .listen_addr = options.listen.addr,
         .listen_port = options.listen.port,
         .remote = !options.no_remote and any_remote_jobs,
+        .terminal = if (remote_attach)
+            .init(&console, ctx.env.get("TERM") orelse DEFAULT_TERM)
+        else
+            null,
     });
 
     var starts = try submission.start(task_manager, selected.items, .{
@@ -447,8 +457,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         } else {
             // Block until the next event arrives, then drain the rest
             const event = events.next() orelse break;
-            const verbose = options.verbose and
-                !task_manager.remote_manager.terminal_active.load(.acquire);
+            const verbose = options.verbose and !task_manager.terminalActive();
             try handleRunEvent(gpa, event, out, started, verbose);
             try drainRunEvents(gpa, events, out, started, verbose);
         }
