@@ -1,6 +1,6 @@
 const std = @import("std");
 const data = @import("data.zig");
-const snap = @import("tui/snapshot.zig");
+const snap = @import("snapshot.zig");
 const scheduler = @import("scheduler/scheduler.zig");
 const remotemanager = @import("remote/remote_manager.zig");
 const parse = @import("parse.zig");
@@ -1331,17 +1331,17 @@ pub const TaskManager = struct {
         arena: std.mem.Allocator,
         task_id: []const u8,
         options: snap.TaskStateOptions,
-    ) !snap.UiTaskDetail {
+    ) !snap.TaskDetail {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
-        var selected_run: ?*const snap.UiTaskRunSnap = null;
+        var selected_run: ?*const snap.RunSnapshot = null;
 
         // Build past runs for the task
-        const runs: []snap.UiTaskRunSnap = blk: {
+        const runs: []snap.RunSnapshot = blk: {
             const cache = try self.datastore.getTaskRuns(self.gpa, task_id);
             const run_entries = cache.runs.values();
-            var runs = try arena.alloc(snap.UiTaskRunSnap, run_entries.len);
+            var runs = try arena.alloc(snap.RunSnapshot, run_entries.len);
 
             for (run_entries, 0..) |*entry, offset| {
                 const meta = &entry.meta;
@@ -1357,7 +1357,7 @@ pub const TaskManager = struct {
                     task_id,
                     selected_run_id,
                 );
-                const jobs = try arena.alloc(snap.UiJobSnap, job_metas.len);
+                const jobs = try arena.alloc(snap.JobSnapshot, job_metas.len);
                 for (jobs, job_metas) |*job, job_meta| job.* = try .fromMeta(arena, job_meta);
                 runs[idx].jobs = jobs;
                 selected_run = &runs[idx];
@@ -1366,15 +1366,15 @@ pub const TaskManager = struct {
         };
 
         // Build the current run if task is running
-        const active_run: ?snap.UiTaskRunSnap = blk: {
+        const active_run: ?snap.RunSnapshot = blk: {
             const sched = self.getScheduler(task_id) orelse break :blk null;
             const run_meta = sched.task_meta;
             if (run_meta.run_id == null and sched.status != .waiting) break :blk null;
 
             // Get job snapshots
-            const jobs: []snap.UiJobSnap = jobs: {
+            const jobs: []snap.JobSnapshot = jobs: {
                 const job_nodes = sched.nodes;
-                var jobs = try arena.alloc(snap.UiJobSnap, job_nodes.len);
+                var jobs = try arena.alloc(snap.JobSnapshot, job_nodes.len);
 
                 for (job_nodes, 0..) |*node, i| {
                     const job = sched.job_states.get(node.id) orelse unreachable;
@@ -1444,14 +1444,14 @@ pub const TaskManager = struct {
     pub fn buildTaskList(
         self: *TaskManager,
         arena: std.mem.Allocator,
-    ) ![]snap.UiTaskSnap {
+    ) ![]snap.TaskSnapshot {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         self.tasks_changed.store(false, .seq_cst);
 
         const tasks = blk: {
             var tasks = try arena.alloc(
-                snap.UiTaskSnap,
+                snap.TaskSnapshot,
                 self.datastore.tasks.count(),
             );
             var idx: usize = 0;
@@ -1489,7 +1489,7 @@ pub const TaskManager = struct {
         return tasks;
     }
 
-    pub fn getStatus(self: *TaskManager) error{Canceled}!snap.AppStatus {
+    pub fn getStatus(self: *TaskManager) error{Canceled}!snap.ManagerStatus {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         return .{

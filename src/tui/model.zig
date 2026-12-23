@@ -4,13 +4,13 @@ const data = @import("../data.zig");
 const date = @import("../types/date.zig");
 const task_types = @import("../types/task.zig");
 const human = @import("../types/human.zig");
-const snap = @import("snapshot.zig");
+const snap = @import("../snapshot.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const Widget = vxfw.Widget;
 const AllocError = std.mem.Allocator.Error;
-const UiSnapshot = snap.UiSnapshot;
+const UiSnapshot = @import("snapshot.zig").UiSnapshot;
 const GenericDiagnostics = @import("../diagnostics.zig").GenericDiagnostics;
 
 const log = std.log.scoped(.tui);
@@ -595,7 +595,7 @@ pub const Model = struct {
     }
 
     /// Check if the data the selected task view was built from has changed.
-    fn selectedTaskStale(self: *Model, task: *const snap.UiTaskSnap) !bool {
+    fn selectedTaskStale(self: *Model, task: *const snap.TaskSnapshot) !bool {
         const built_id = self.built.task_id orelse return true;
         if (!std.mem.eql(u8, built_id, task.meta.id)) return true;
         if (self.built.selected_run_id !=
@@ -794,7 +794,7 @@ pub const Model = struct {
     }
 
     /// Return the active run id from a detail snapshot.
-    fn activeRunId(detail: *const snap.UiTaskDetail) ?u64 {
+    fn activeRunId(detail: *const snap.TaskDetail) ?u64 {
         const active = detail.active_run orelse return null;
         return switch (active.state) {
             .run => |run| run.run_id,
@@ -803,7 +803,7 @@ pub const Model = struct {
     }
 
     /// Return the newest loaded historical run id, if any.
-    fn newestRunId(detail: *const snap.UiTaskDetail) ?u64 {
+    fn newestRunId(detail: *const snap.TaskDetail) ?u64 {
         if (detail.past_runs.len == 0) return null;
         return detail.past_runs[0].state.completed.run_id;
     }
@@ -816,7 +816,7 @@ pub const Model = struct {
     }
 
     /// Return the last finished run of the task the user has not seen.
-    fn unseenRun(self: *const Model, task: *const snap.UiTaskSnap) ?snap.LastRun {
+    fn unseenRun(self: *const Model, task: *const snap.TaskSnapshot) ?snap.LastRun {
         if (runIsUnseen(self.acked_runs.get(task.meta.id), task.last_run))
             return task.last_run;
         return null;
@@ -839,8 +839,8 @@ pub const Model = struct {
     /// displayed run.
     fn ackDisplayedRun(
         self: *Model,
-        task: *const snap.UiTaskSnap,
-        detail: *const snap.UiTaskDetail,
+        task: *const snap.TaskSnapshot,
+        detail: *const snap.TaskDetail,
     ) void {
         const selected = detail.selected_run orelse return;
         if (selected.state != .completed) return;
@@ -1115,7 +1115,7 @@ const TaskSplit = struct {
     }
 
     /// Set selected task data state
-    fn setSelectedState(self: *@This(), state: ?*const snap.UiTaskDetail) void {
+    fn setSelectedState(self: *@This(), state: ?*const snap.TaskDetail) void {
         return self.selected_task_view.setData(self.selectedTask(), state);
     }
 
@@ -1134,7 +1134,7 @@ const TaskSplit = struct {
     }
 
     /// Get the selected task metadata
-    fn selectedTask(self: *@This()) ?*const snap.UiTaskSnap {
+    fn selectedTask(self: *@This()) ?*const snap.TaskSnapshot {
         if (self.task_list_view.cursor >= self.task_list_view.item_count orelse 0)
             return null;
         return self.tasks_models.items[self.task_list_view.cursor].task;
@@ -1145,8 +1145,8 @@ const TaskView = struct {
     parent: *TaskSplit,
 
     task: ?struct {
-        data: *const snap.UiTaskSnap,
-        details: *const snap.UiTaskDetail,
+        data: *const snap.TaskSnapshot,
+        details: *const snap.TaskDetail,
     } = null,
 
     tab: enum { task_run, run_list } = .task_run,
@@ -1803,7 +1803,7 @@ const TaskView = struct {
 
         const drawFn = struct {
             fn draw(opq: *anyopaque, ctx: vxfw.DrawContext) AllocError!vxfw.Surface {
-                const job: *const snap.UiJobSnap = @ptrCast(@alignCast(opq));
+                const job: *const snap.JobSnapshot = @ptrCast(@alignCast(opq));
                 var segments = try ctx.arena.alloc(vxfw.RichText.TextSpan, 3);
                 var text: vxfw.RichText = .{ .text = segments };
 
@@ -1859,7 +1859,7 @@ const TaskView = struct {
     fn getJobLog(
         self: *@This(),
         arena: std.mem.Allocator,
-        job: *const snap.UiJobSnap,
+        job: *const snap.JobSnapshot,
         area: struct { height: u16, width: u16 },
     ) []const u8 {
         var vstate = &self.log_view_state;
@@ -1975,8 +1975,8 @@ const TaskView = struct {
     /// Set the data for the selected task
     fn setData(
         self: *@This(),
-        selected: ?*const snap.UiTaskSnap,
-        task_details: ?*const snap.UiTaskDetail,
+        selected: ?*const snap.TaskSnapshot,
+        task_details: ?*const snap.TaskDetail,
     ) void {
         self.task = if (selected != null and task_details != null) .{
             .data = selected.?,
@@ -2045,7 +2045,7 @@ const TaskView = struct {
     }
 
     /// Get the displayed task run
-    fn displayedRun(self: *const TaskView) ?*const snap.UiTaskRunSnap {
+    fn displayedRun(self: *const TaskView) ?*const snap.RunSnapshot {
         const task = self.task orelse return null;
         if (task.details.selected_run) |selected| return selected;
         if (task.details.active_run) |*a| return a;
@@ -2054,7 +2054,7 @@ const TaskView = struct {
 
     /// Check if the run with `pinned` id is the currently displayed run.
     fn pinnedRunDisplayed(
-        details: *const snap.UiTaskDetail,
+        details: *const snap.TaskDetail,
         pinned: u64,
     ) bool {
         if (details.selected_run) |selected| {
@@ -2091,7 +2091,7 @@ const TaskView = struct {
     }
 
     /// Get the currently selected run from the list
-    fn selectedRunFromList(self: *@This()) ?*snap.UiTaskRunSnap {
+    fn selectedRunFromList(self: *@This()) ?*snap.RunSnapshot {
         const task = self.task orelse return null;
         const list_view = self.task_runs_list_view;
         if (list_view.cursor >= task.details.past_runs.len) return null;
@@ -2099,7 +2099,7 @@ const TaskView = struct {
     }
 
     /// Get the currently selected job from the list
-    fn selectedJobFromList(self: *@This()) ?*snap.UiJobSnap {
+    fn selectedJobFromList(self: *@This()) ?*snap.JobSnapshot {
         const run = self.displayedRun() orelse {
             self.display_job_log = false;
             return null;
@@ -2110,7 +2110,7 @@ const TaskView = struct {
 };
 
 const TaskListItem = struct {
-    task: *const snap.UiTaskSnap,
+    task: *const snap.TaskSnapshot,
     model: *Model,
 
     fn widget(self: *@This()) Widget {

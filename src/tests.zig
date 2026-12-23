@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const parse = @import("parse.zig");
 const manager = @import("taskmanager.zig");
 const data = @import("data.zig");
-const snap = @import("tui/snapshot.zig");
+const snap = @import("snapshot.zig");
 const run = @import("run.zig");
 const remote_agent = @import("remote/remote_agent.zig");
 const remote_manager = @import("remote/remote_manager.zig");
@@ -37,7 +37,7 @@ const idle_timeout: std.Io.Timeout = .{
 };
 
 /// Find a task in the task list snapshot by its id.
-fn findTask(tasks: []snap.UiTaskSnap, task_id: []const u8) ?*snap.UiTaskSnap {
+fn findTask(tasks: []snap.TaskSnapshot, task_id: []const u8) ?*snap.TaskSnapshot {
     for (tasks) |*task| {
         if (std.mem.eql(u8, task.meta.id, task_id)) return task;
     }
@@ -2098,7 +2098,7 @@ test "manager_last_finished_run" {
 
         try task_manager.waitUntilIdle(idle_timeout);
 
-        var detail: snap.UiTaskDetail = undefined;
+        var detail: snap.TaskDetail = undefined;
         var waited: usize = 0;
         while (true) {
             detail = try task_manager.buildTaskState(
