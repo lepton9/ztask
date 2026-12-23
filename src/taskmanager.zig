@@ -31,7 +31,27 @@ test {
     _ = scheduler;
 }
 
-pub const AttachJob = union(enum) { first, name: []const u8 };
+pub const AttachJob = union(enum) {
+    first,
+    name: []const u8,
+
+    /// Resolve to a job owned by the task, even for a caller-supplied name.
+    pub fn resolve(
+        self: AttachJob,
+        task: *Task,
+        gpa: std.mem.Allocator,
+        diagnostics: ?*GenericDiagnostics,
+    ) !?*const task_zig.Job {
+        switch (self) {
+            .first => return if (task.jobs.count() == 0) null else &task.jobs.values()[0],
+            .name => |name| {
+                if (task.findJob(name)) |job| return job;
+                const d = diagnostics orelse return error.UnknownAttachJob;
+                return d.failf(gpa, error.UnknownAttachJob, "Unknown job to attach to: '{s}'", .{name});
+            },
+        }
+    }
+};
 
 pub const BeginTaskOptions = struct {
     /// Job name to run in attached mode
@@ -1069,6 +1089,10 @@ pub const TaskManager = struct {
                 },
                 else => break :blk s,
             };
+            const attached = if (options.attach_job) |attach|
+                try attach.resolve(task, self.gpa, diagnostics)
+            else
+                null;
             const s = try Scheduler.init(
                 self.io,
                 self.gpa,
@@ -1082,25 +1106,7 @@ pub const TaskManager = struct {
                     null,
                 .{ .ptr = self, .callback = TaskManager.notifyWork },
             );
-            s.attach_job = attach: {
-                const a = options.attach_job orelse break :attach null;
-                switch (a) {
-                    .first => {
-                        if (task.jobs.count() == 0) break :attach null;
-                        break :attach task.jobs.values()[0].name;
-                    },
-                    .name => |n| {
-                        const values = task.jobs.values();
-                        for (0..values.len) |i| {
-                            const job = values[i];
-                            if (std.mem.eql(u8, n, job.name)) break :attach n;
-                        }
-                        const err = error.UnknownAttachJob;
-                        const d = diagnostics orelse return err;
-                        return d.failf(self.gpa, err, "Unknown job to attach to: '{s}'", .{n});
-                    },
-                }
-            };
+            s.attach_job = if (attached) |job| job.name else null;
             s.retrigger = options.retrigger;
             try self.schedulers.put(self.gpa, task, s);
             break :blk s;

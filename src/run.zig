@@ -8,8 +8,7 @@ const builtin = @import("builtin");
 const parse = @import("parse.zig");
 const task_types = @import("types/task.zig");
 
-const Id = task_types.Id;
-const Task = task_types.Task;
+const submission = @import("submission.zig");
 const temp_triggers = @import("temp_triggers.zig");
 
 const ParseDiag = parse.ParseDiag;
@@ -249,33 +248,7 @@ pub const RunOptions = struct {
 
 pub const TempTrigger = temp_triggers.TempTrigger;
 
-/// A task tracked by the `runTask` event loop.
-const SelectedTask = struct {
-    id_value: u64,
-    /// Copy of the formatted task ID.
-    id_buf: [Id.MAX_LEN]u8 = undefined,
-    id_len: u8 = 0,
-    /// The task was started successfully.
-    began: bool = true,
-    /// The task has at least one trigger.
-    has_trigger: bool = false,
-
-    /// The formatted task ID.
-    fn id(self: *const SelectedTask) []const u8 {
-        return self.id_buf[0..self.id_len];
-    }
-};
-
-/// Find a selected task by its ID value.
-fn findSelectedTask(
-    selected: []const SelectedTask,
-    task_id: u64,
-) ?*const SelectedTask {
-    for (selected) |*sel| {
-        if (sel.id_value == task_id) return sel;
-    }
-    return null;
-}
+const SelectedTask = submission.ResolvedTask;
 
 /// Run one or more tasks either with paths or IDs.
 ///
@@ -308,83 +281,17 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     var any_started_triggers: bool = false;
 
     for (options.tasks) |select| {
-        const task: *Task = switch (select) {
-            .path => |path| task_manager.loadOrCreateWithPath(
-                path,
-                options.diagnostics,
-            ) catch |err| {
-                if (single) return switch (err) {
-                    error.ErrorOpenFile => error.ErrorOpenFilePath,
-                    error.FileNotFound => error.TaskNotFoundPath,
-                    else => err,
-                };
-                reportTaskError(io, select, options.diagnostics, err);
-                if (options.diagnostics) |d| d.deinit(gpa);
-                start_failed = true;
-                continue;
-            },
-            .id => |id| task_manager.loadTaskWithId(
-                id,
-                options.diagnostics,
-            ) catch |err| {
-                if (single) return switch (err) {
-                    error.TaskNotFound => error.TaskNotFoundId,
-                    else => err,
-                };
-                reportTaskError(io, select, options.diagnostics, err);
-                if (options.diagnostics) |d| d.deinit(gpa);
-                start_failed = true;
-                continue;
-            },
-        };
-
-        const has_remote_jobs: bool = blk: {
-            var job_it = task.jobs.iterator();
-            while (job_it.next()) |entry| {
-                if (entry.value_ptr.run_on == .remote) break :blk true;
-            }
-            break :blk false;
-        };
-        if (has_remote_jobs) any_remote_jobs = true;
-
-        if (options.no_remote and has_remote_jobs) {
-            if (single) return error.RemoteJobsWithNoRemote;
-            fmtWriteErr(
-                io,
-                "Task '{s}' has remote jobs but --no-remote was set\n",
-                .{task.name},
-            ) catch {};
-            start_failed = true;
-            continue;
-        }
-
-        // Validate pty terminal support in attached mode
-        if (options.attach_job) |attach| {
-            for (task.jobs.values(), 0..) |job, i| {
-                const matches = switch (attach) {
-                    .first => i == 0,
-                    .name => |name| std.mem.eql(u8, name, job.name),
-                };
-                if (matches and job.run_on == .remote) try @import("terminal/Console.zig").validate();
-            }
-        }
-
-        // Skip tasks that are already selected
-        if (findSelectedTask(selected.items, task.id.value) != null) {
-            if (options.verbose) {
-                fmtWrite(io, "Task '{s}' is already selected\n", .{
-                    task.name,
-                }) catch {};
-            }
-            continue;
-        }
-
-        // Inject the command line triggers into the task
-        var diag: temp_triggers.Diagnostic = .none;
-        temp_triggers.apply(io, gpa, task, options.triggers, .{ .diagnostic = &diag }) catch |cause| {
-            const err = if (options.diagnostics) |d| switch (diag) {
+        var context: submission.ErrorContext = .{};
+        const result = submission.resolve(task_manager, select, selected.items, .{
+            .triggers = options.triggers,
+            .no_remote = options.no_remote,
+            .attach_job = options.attach_job,
+            .diagnostics = options.diagnostics,
+            .context = &context,
+        }) catch |cause| {
+            const err = if (options.diagnostics) |d| switch (context.trigger) {
                 .none => cause,
-                .duplicate => d.failf(gpa, cause, "Task '{s}' already has the same trigger", .{task.name}),
+                .duplicate => d.failf(gpa, cause, "Task '{s}' already has the same trigger", .{context.task_name}),
                 .invalid_time => |input| d.failf(
                     gpa,
                     cause,
@@ -392,21 +299,33 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
                     .{ @tagName(input.kind), input.value },
                 ),
             } else cause;
-            if (single) return err;
-            reportTaskError(io, select, options.diagnostics, err);
+            if (single) return switch (select) {
+                .path => switch (err) {
+                    error.ErrorOpenFile => error.ErrorOpenFilePath,
+                    error.FileNotFound => error.TaskNotFoundPath,
+                    else => err,
+                },
+                .id => if (err == error.TaskNotFound) error.TaskNotFoundId else err,
+            };
+            if (err == error.RemoteJobsWithNoRemote) {
+                fmtWriteErr(io, "Task '{s}' has remote jobs but --no-remote was set\n", .{context.task_name}) catch {};
+            } else {
+                reportTaskError(io, select, options.diagnostics, err);
+            }
             if (options.diagnostics) |d| d.deinit(gpa);
             start_failed = true;
             continue;
         };
-
-        const id_str = task.id.fmt();
-        try selected.append(gpa, .{
-            .id_value = task.id.value,
-            .id_len = @intCast(id_str.len),
-            .has_trigger = task.hasTriggers(),
-        });
-        const sel = &selected.items[selected.items.len - 1];
-        @memcpy(sel.id_buf[0..id_str.len], id_str);
+        switch (result) {
+            .duplicate => |name| if (options.verbose) {
+                fmtWrite(io, "Task '{s}' is already selected\n", .{name}) catch {};
+            },
+            .selected => |task| {
+                if (task.remote_attach) try @import("terminal/Console.zig").validate();
+                if (task.has_remote_jobs) any_remote_jobs = true;
+                selected.appendAssumeCapacity(task);
+            },
+        }
     }
 
     const Event = union(enum) {
@@ -484,6 +403,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         .remote = !options.no_remote and any_remote_jobs,
     });
 
+    var started: usize = 0;
     for (selected.items) |*sel| {
         task_manager.beginTask(sel.id(), .{
             .attach_job = if (single) options.attach_job else null,
@@ -494,11 +414,14 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
             if (single) return err;
             reportBeginTaskError(io, sel, options.diagnostics, err);
             if (options.diagnostics) |d| d.deinit(gpa);
-            sel.began = false;
             start_failed = true;
+            continue;
         };
-        if (sel.began and sel.has_trigger) any_started_triggers = true;
+        if (sel.has_trigger) any_started_triggers = true;
+        selected.items[started] = sel.*;
+        started += 1;
     }
+    selected.shrinkRetainingCapacity(started);
 
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
@@ -560,7 +483,7 @@ fn handleRunEvent(
     switch (ev) {
         .run_finished => |e| {
             if (!verbose) return;
-            const sel = findSelectedTask(selected, e.task_id) orelse return;
+            const sel = submission.find(selected, e.task_id) orelse return;
             try out.print(
                 "{s:<12} task={s} status={s}\n",
                 .{ "run_finished", sel.id(), @tagName(e.status) },
@@ -569,7 +492,7 @@ fn handleRunEvent(
         .info => |e| {
             defer gpa.free(e.msg);
             if (!verbose) return;
-            const sel = findSelectedTask(selected, e.task_id) orelse return;
+            const sel = submission.find(selected, e.task_id) orelse return;
             try out.print(
                 "{s:<12} task={s} {s}\n",
                 .{ "info", sel.id(), e.msg },
@@ -586,7 +509,7 @@ fn handleRunEvent(
         },
         .sync_progress => |e| {
             if (!verbose) return;
-            const sel = findSelectedTask(selected, e.task_id) orelse return;
+            const sel = submission.find(selected, e.task_id) orelse return;
             var byte_buf: [32]u8 = undefined;
             var dur_buf: [16]u8 = undefined;
             try out.print(
@@ -623,7 +546,6 @@ fn drainRunEvents(
 /// Check if all the started tasks are inactive.
 fn tasksInactive(task_manager: *TaskManager, selected: []const SelectedTask) bool {
     for (selected) |*sel| {
-        if (!sel.began) continue;
         const active = task_manager.isTaskActive(sel.id()) catch continue;
         if (active) return false;
     }
@@ -858,10 +780,7 @@ pub fn addTasks(ctx: RunCtx, options: AddOptions) !void {
     try fmtWrite(ctx.io, "Added {d} tasks", .{added});
 }
 
-pub const TaskSelect = union(enum) {
-    path: []const u8,
-    id: []const u8,
-};
+pub const TaskSelect = submission.TaskSelect;
 
 pub const TaskOptions = struct {
     task: TaskSelect,
