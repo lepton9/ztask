@@ -1,4 +1,5 @@
-//! Resolve tasks for one submission before starting the manager.
+//! Resolve a batch before manager startup, then start the selected tasks.
+
 const std = @import("std");
 const manager = @import("taskmanager.zig");
 const temp_triggers = @import("temp_triggers.zig");
@@ -93,6 +94,66 @@ pub fn resolve(
         .has_remote_jobs = has_remote_jobs,
         .remote_attach = if (attached) |job| job.run_on == .remote else false,
     } };
+}
+
+pub const StartOptions = struct {
+    attach_job: ?manager.AttachJob = null,
+    retrigger: bool = false,
+    verbose_events: bool = false,
+};
+
+pub const StartFailure = struct {
+    id: Id,
+    err: anyerror,
+    diagnostics: GenericDiagnostics,
+};
+
+pub const StartResult = struct {
+    started: std.ArrayList(ResolvedTask) = .empty,
+    failed: std.ArrayList(StartFailure) = .empty,
+    has_triggers: bool = false,
+
+    /// Release the result and all diagnostics with the manager's allocator.
+    pub fn deinit(self: *StartResult, gpa: std.mem.Allocator) void {
+        for (self.failed.items) |*failure| failure.diagnostics.deinit(gpa);
+        self.failed.deinit(gpa);
+        self.started.deinit(gpa);
+    }
+};
+
+/// Start a resolved batch on a running manager. Each task is attempted once
+/// in order. A successful start includes tasks waiting for their first trigger.
+pub fn start(
+    tm: *manager.TaskManager,
+    tasks: []const ResolvedTask,
+    options: StartOptions,
+) !StartResult {
+    if (options.attach_job != null and tasks.len != 1) return error.AttachRequiresSingleTask;
+
+    var result: StartResult = .{};
+    errdefer result.deinit(tm.gpa);
+    try result.started.ensureTotalCapacity(tm.gpa, tasks.len);
+    try result.failed.ensureTotalCapacity(tm.gpa, tasks.len);
+
+    for (tasks) |*task| {
+        var diagnostics: GenericDiagnostics = .{};
+        tm.beginTask(task.id.fmt(), .{
+            .attach_job = options.attach_job,
+            .retrigger = options.retrigger,
+            .verbose_events = options.verbose_events,
+            .diagnostics = &diagnostics,
+        }) catch |err| {
+            result.failed.appendAssumeCapacity(.{
+                .id = task.id,
+                .err = err,
+                .diagnostics = diagnostics,
+            });
+            continue;
+        };
+        result.started.appendAssumeCapacity(task.*);
+        if (task.has_trigger) result.has_triggers = true;
+    }
+    return result;
 }
 
 const TestEnv = @import("testing/utils.zig").TestEnv;

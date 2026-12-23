@@ -278,7 +278,6 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
 
     var start_failed = false;
     var any_remote_jobs: bool = false;
-    var any_started_triggers: bool = false;
 
     for (options.tasks) |select| {
         var context: submission.ErrorContext = .{};
@@ -403,25 +402,21 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         .remote = !options.no_remote and any_remote_jobs,
     });
 
-    var started: usize = 0;
-    for (selected.items) |*sel| {
-        task_manager.beginTask(sel.id.fmt(), .{
-            .attach_job = if (single) options.attach_job else null,
-            .retrigger = options.retrigger,
-            .verbose_events = options.verbose,
-            .diagnostics = options.diagnostics,
-        }) catch |err| {
-            if (single) return err;
-            reportBeginTaskError(io, sel, options.diagnostics, err);
-            if (options.diagnostics) |d| d.deinit(gpa);
-            start_failed = true;
-            continue;
-        };
-        if (sel.has_trigger) any_started_triggers = true;
-        selected.items[started] = sel.*;
-        started += 1;
+    var starts = try submission.start(task_manager, selected.items, .{
+        .attach_job = if (single) options.attach_job else null,
+        .retrigger = options.retrigger,
+        .verbose_events = options.verbose,
+    });
+    defer starts.deinit(gpa);
+    for (starts.failed.items) |*failure| {
+        if (single) {
+            if (options.diagnostics) |d| std.mem.swap(GenericDiagnostics, d, &failure.diagnostics);
+            return failure.err;
+        }
+        reportBeginTaskError(io, failure);
+        start_failed = true;
     }
-    selected.shrinkRetainingCapacity(started);
+    const started = starts.started.items;
 
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
@@ -429,10 +424,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
 
     while (true) {
         if (tui_input.Sig.seen.load(.seq_cst)) break;
-        if (!any_started_triggers and tasksInactive(
-            task_manager,
-            selected.items,
-        )) break;
+        if (!starts.has_triggers and tasksInactive(task_manager, started)) break;
 
         if (input_loop) |l| {
             const event = l.nextEvent() catch break;
@@ -447,7 +439,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
                         gpa,
                         events,
                         out,
-                        selected.items,
+                        started,
                         options.verbose,
                     );
                 },
@@ -457,8 +449,8 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
             const event = events.next() orelse break;
             const verbose = options.verbose and
                 !task_manager.remote_manager.terminal_active.load(.acquire);
-            try handleRunEvent(gpa, event, out, selected.items, verbose);
-            try drainRunEvents(gpa, events, out, selected.items, verbose);
+            try handleRunEvent(gpa, event, out, started, verbose);
+            try drainRunEvents(gpa, events, out, started, verbose);
         }
         try out.flush();
     }
@@ -466,7 +458,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     // Stop any tasks that might be still running
     task_manager.stopAllTasks();
     task_manager.waitUntilIdle(.none) catch {};
-    try drainRunEvents(gpa, events, out, selected.items, options.verbose);
+    try drainRunEvents(gpa, events, out, started, options.verbose);
     try out.flush();
     if (start_failed) return error.TaskStartFailed;
     return;
@@ -608,18 +600,13 @@ fn reportTaskError(
 }
 
 /// Report a `beginTask` error to stderr. Used when running multiple tasks.
-fn reportBeginTaskError(
-    io: std.Io,
-    sel: *const SelectedTask,
-    diagnostics: ?*GenericDiagnostics,
-    err: anyerror,
-) void {
-    if (diagnostics) |d| if (d.message) |msg| {
-        fmtWriteErr(io, "Task '{s}': {s}\n", .{ sel.id.fmt(), msg }) catch {};
+fn reportBeginTaskError(io: std.Io, failure: *const submission.StartFailure) void {
+    if (failure.diagnostics.message) |msg| {
+        fmtWriteErr(io, "Task '{s}': {s}\n", .{ failure.id.fmt(), msg }) catch {};
         return;
-    };
+    }
     fmtWriteErr(io, "Failed to start task '{s}': {any}\n", .{
-        sel.id.fmt(), err,
+        failure.id.fmt(), failure.err,
     }) catch {};
 }
 
