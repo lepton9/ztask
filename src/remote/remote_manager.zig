@@ -1,6 +1,6 @@
 const std = @import("std");
 const localrunner = @import("../runner/localrunner.zig");
-const AttachedTerminal = @import("AttachedTerminal.zig");
+const TerminalAttachment = @import("TerminalAttachment.zig");
 const Terminal = @import("../terminal/Terminal.zig");
 const protocol = @import("protocol.zig");
 const compression = @import("compression.zig");
@@ -400,7 +400,7 @@ pub const RemoteManager = struct {
     agent_count: std.atomic.Value(usize) = .init(0),
 
     endpoint: ?Terminal = null,
-    terminal: ?AttachedTerminal = null,
+    terminal: ?TerminalAttachment = null,
     /// Published under mutex only while blocked in terminal.wait.
     waiting_terminal: ?Terminal = null,
     /// Is a terminal for running a job active and in the foreground.
@@ -836,7 +836,7 @@ pub const RemoteManager = struct {
     }
 
     /// Return the terminal for the job if it has one.
-    fn terminalFor(self: *RemoteManager, agent: *AgentHandle, id: u64) ?*AttachedTerminal {
+    fn terminalFor(self: *RemoteManager, agent: *AgentHandle, id: u64) ?*TerminalAttachment {
         const t = if (self.terminal) |*t| t else return null;
         if (t.job_id != id) return null;
         const req = self.dispatched_jobs.getPtr(id) orelse return null;
@@ -862,7 +862,7 @@ pub const RemoteManager = struct {
                         if (t.job_id == m.job_id) return;
                         return self.failTerminal(agent, m.job_id, error.TerminalBusy);
                     }
-                    self.terminal = AttachedTerminal.init(
+                    self.terminal = TerminalAttachment.init(
                         self.gpa,
                         m.job_id,
                         &agent.workers.outbox,

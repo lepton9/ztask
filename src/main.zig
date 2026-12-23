@@ -20,7 +20,7 @@ pub const std_options: std.Options = .{
 
 // Restore terminal on panic.
 fn recoverPanic(msg: []const u8, ret_addr: ?usize) noreturn {
-    @import("terminal/Console.zig").recover();
+    @import("terminal/LocalConsole.zig").recover();
     vaxis.recover();
     std.debug.defaultPanic(msg, ret_addr);
 }
@@ -28,7 +28,7 @@ pub const panic: type = std.debug.FullPanic(recoverPanic);
 
 pub const debug = struct {
     pub fn handleSegfault(addr: ?usize, name: []const u8, ctx: ?std.debug.CpuContextPtr) noreturn {
-        @import("terminal/Console.zig").recover();
+        @import("terminal/LocalConsole.zig").recover();
         std.debug.defaultHandleSegfault(addr, name, ctx);
     }
 };

@@ -27,7 +27,7 @@ test {
     _ = run;
     _ = @import("temp_triggers.zig");
     _ = @import("submission.zig");
-    _ = @import("terminal/Console.zig");
+    _ = @import("terminal/LocalConsole.zig");
     _ = @import("remote/glob.zig");
     _ = @import("remote/workspace.zig");
     _ = @import("remote/sync.zig");

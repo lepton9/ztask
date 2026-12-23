@@ -18,7 +18,7 @@ const tui_input = @import("tui/input.zig");
 const InputLoop = tui_input.InputLoop;
 const RemoteAgent = remote_agent.RemoteAgent;
 const TaskManager = manager.TaskManager;
-const Console = @import("terminal/Console.zig");
+const LocalConsole = @import("terminal/LocalConsole.zig");
 const GenericDiagnostics = @import("diagnostics.zig").GenericDiagnostics;
 const human = @import("types/human.zig");
 const editor = @import("editor.zig");
@@ -263,7 +263,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     const single = options.tasks.len == 1;
 
     // The manager borrows the endpoint. Raw mode begins only at job_start.
-    var console: Console = .{};
+    var console: LocalConsole = .{};
     var remote_attach = false;
 
     const task_manager: *TaskManager =
@@ -324,7 +324,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
             },
             .selected => |task| {
                 if (task.remote_attach) {
-                    try Console.validate();
+                    try LocalConsole.validate();
                     remote_attach = true;
                 }
                 if (task.has_remote_jobs) any_remote_jobs = true;
