@@ -405,7 +405,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
 
     var started: usize = 0;
     for (selected.items) |*sel| {
-        task_manager.beginTask(sel.id(), .{
+        task_manager.beginTask(sel.id.fmt(), .{
             .attach_job = if (single) options.attach_job else null,
             .retrigger = options.retrigger,
             .verbose_events = options.verbose,
@@ -486,7 +486,7 @@ fn handleRunEvent(
             const sel = submission.find(selected, e.task_id) orelse return;
             try out.print(
                 "{s:<12} task={s} status={s}\n",
-                .{ "run_finished", sel.id(), @tagName(e.status) },
+                .{ "run_finished", sel.id.fmt(), @tagName(e.status) },
             );
         },
         .info => |e| {
@@ -495,7 +495,7 @@ fn handleRunEvent(
             const sel = submission.find(selected, e.task_id) orelse return;
             try out.print(
                 "{s:<12} task={s} {s}\n",
-                .{ "info", sel.id(), e.msg },
+                .{ "info", sel.id.fmt(), e.msg },
             );
         },
         .err => |e| {
@@ -516,7 +516,7 @@ fn handleRunEvent(
                 "{s:<12} task={s} dispatch={x} {s}/{s} {s}: {d} files, {s}, {s}\n",
                 .{
                     if (e.leg == .artifacts) "artifacts" else "sync",
-                    sel.id(),
+                    sel.id.fmt(),
                     e.dispatch_id,
                     @tagName(e.direction),
                     @tagName(e.mode),
@@ -546,7 +546,7 @@ fn drainRunEvents(
 /// Check if all the started tasks are inactive.
 fn tasksInactive(task_manager: *TaskManager, selected: []const SelectedTask) bool {
     for (selected) |*sel| {
-        const active = task_manager.isTaskActive(sel.id()) catch continue;
+        const active = task_manager.isTaskActive(sel.id.fmt()) catch continue;
         if (active) return false;
     }
     return true;
@@ -615,11 +615,11 @@ fn reportBeginTaskError(
     err: anyerror,
 ) void {
     if (diagnostics) |d| if (d.message) |msg| {
-        fmtWriteErr(io, "Task '{s}': {s}\n", .{ sel.id(), msg }) catch {};
+        fmtWriteErr(io, "Task '{s}': {s}\n", .{ sel.id.fmt(), msg }) catch {};
         return;
     };
     fmtWriteErr(io, "Failed to start task '{s}': {any}\n", .{
-        sel.id(), err,
+        sel.id.fmt(), err,
     }) catch {};
 }
 
@@ -1339,7 +1339,7 @@ test "sync_tasks_id_change" {
     });
     defer repaired.deinit(gpa);
 
-    var id_b = task_types.Id.fromPath(b_meta.file_path);
+    const id_b = task_types.Id.fromPath(b_meta.file_path);
 
     try expect(
         repaired.tasks.get("a") == null and repaired.tasks.get("a-new") != null,

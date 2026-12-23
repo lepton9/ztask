@@ -89,7 +89,7 @@ pub fn editTaskFile(
         try std.Io.Dir.renameAbsolute(edit_path, file_path, io);
         std.Io.Dir.deleteFileAbsolute(io, resume_file) catch {};
 
-        var id_value: Id = if (parsed.id.str != null)
+        const id_value: Id = if (parsed.id.custom)
             parsed.id
         else
             Id.fromPath(file_path);

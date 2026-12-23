@@ -407,7 +407,7 @@ fn parseTask(
 
     const t = try Task.init(cx.gpa, name);
     errdefer t.deinit(cx.gpa);
-    if (id_maybe) |id| t.id = task.Id.fromCustom(cx.gpa, id) catch |err| {
+    if (id_maybe) |id| t.id = task.Id.fromCustom(id) catch |err| {
         return cx.at("id").failf(
             ParseError.InvalidId,
             null,
@@ -1268,7 +1268,7 @@ pub fn loadTaskDiag(
     var real_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const real_n = try cwd.realPathFile(io, path, &real_path_buf);
     t.file_path = try gpa.dupe(u8, real_path_buf[0..real_n]);
-    if (t.id.str == null and t.id.value == 0)
+    if (!t.id.custom)
         t.id = .fromPath(t.file_path orelse unreachable);
     return t;
 }
@@ -1407,8 +1407,8 @@ test "parse_task" {
     ;
     const t = try parseTaskBuffer(io, gpa, source);
     defer t.deinit(gpa);
-    try std.testing.expect(t.id.str != null);
-    try std.testing.expect(std.mem.eql(u8, t.id.str.?, "123"));
+    try std.testing.expect(t.id.custom);
+    try std.testing.expect(std.mem.eql(u8, t.id.fmt(), "123"));
     try std.testing.expect(std.mem.eql(u8, t.name, "test"));
     try std.testing.expect(t.triggers.items.len == 1);
     try std.testing.expect(t.triggers.items[0] == .watch);

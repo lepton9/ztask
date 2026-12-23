@@ -32,7 +32,6 @@ pub const Task = struct {
         var it = self.jobs.iterator();
         while (it.next()) |entry| entry.value_ptr.*.deinit(gpa);
         self.jobs.deinit(gpa);
-        self.id.deinit(gpa);
 
         if (self.cwd) |path| gpa.free(path);
         if (self.file_path) |path| gpa.free(path);
@@ -87,7 +86,7 @@ pub const Task = struct {
         const writer = &output.writer;
 
         try appendYamlField(writer, 0, "name", task.name);
-        if (task.id.str) |id_str| try appendYamlField(writer, 0, "id", id_str);
+        if (task.id.custom) try appendYamlField(writer, 0, "id", task.id.fmt());
         if (task.cwd) |cwd| try appendYamlField(writer, 0, "cwd", cwd);
         if (task.sync) |s| try appendYamlSyncBlock(writer, 0, s);
 
@@ -635,15 +634,10 @@ pub const Step = union(enum) {
 pub const Id = struct {
     value: u64 = 0,
     bytes: [MAX_LEN]u8 = @splat(0),
-    /// Allocated custom id string.
-    str: ?[]const u8 = null,
+    len: u8 = 0,
+    custom: bool = false,
 
     pub const MAX_LEN = 16;
-
-    pub fn deinit(self: *Id, gpa: std.mem.Allocator) void {
-        if (self.str) |s| gpa.free(s);
-        self.* = .{};
-    }
 
     fn validateCustom(raw: []const u8) !void {
         if (raw.len == 0) return error.EmptyIdValue;
@@ -658,26 +652,30 @@ pub const Id = struct {
     }
 
     /// Make a custom ID from a string value.
-    pub fn fromCustom(gpa: std.mem.Allocator, raw: []const u8) !Id {
+    pub fn fromCustom(raw: []const u8) !Id {
         const trimmed = std.mem.trim(u8, raw, " \t\n\r");
         try validateCustom(trimmed);
-        const duped = try gpa.dupe(u8, trimmed);
-        const value = std.hash.XxHash64.hash(0, duped);
-        return .{ .value = value, .str = duped };
+        var id: Id = .{
+            .value = std.hash.XxHash64.hash(0, trimmed),
+            .len = @intCast(trimmed.len),
+            .custom = true,
+        };
+        @memcpy(id.bytes[0..trimmed.len], trimmed);
+        return id;
     }
 
-    /// Make Id from a path.
+    /// Derive the ID from the task file path.
     pub fn fromPath(path: []const u8) Id {
-        const value = std.hash.XxHash64.hash(0, path);
-        return .{ .value = value };
+        var id: Id = .{ .value = std.hash.XxHash64.hash(0, path) };
+        const hex = std.fmt.bufPrint(&id.bytes, "{x}", .{id.value}) catch unreachable;
+        id.len = @intCast(hex.len);
+        return id;
     }
 
-    /// Format the task ID to a string.
-    pub fn fmt(self: *Id) []const u8 {
-        if (self.str) |s| return s;
-        return std.fmt.bufPrint(self.bytes[0..], "{x}", .{
-            self.value,
-        }) catch unreachable;
+    /// The returned slice borrows this ID's storage.
+    pub fn fmt(self: *const Id) []const u8 {
+        if (self.len == 0) return "0";
+        return self.bytes[0..self.len];
     }
 };
 
@@ -685,7 +683,7 @@ test "task_to_yaml" {
     const gpa = std.testing.allocator;
     var t = try Task.init(gpa, "test");
     defer t.deinit(gpa);
-    t.id = try .fromCustom(gpa, "custom-id");
+    t.id = try .fromCustom("custom-id");
     try t.addTrigger(gpa, .{
         .watch = .{ .path = try gpa.dupe(u8, "src/main.zig") },
     });
@@ -765,7 +763,7 @@ test "task_to_yaml_escaped" {
     const gpa = std.testing.allocator;
     var t = try Task.init(gpa, "task: \"quoted\"\\name");
     defer t.deinit(gpa);
-    t.id = try .fromCustom(gpa, "id-value");
+    t.id = try .fromCustom("id-value");
     t.cwd = try gpa.dupe(u8, ".");
     try t.addTrigger(gpa, .{ .interval = .{ .h = 0, .min = 0, .sec = 1, .ms = 234 } });
 

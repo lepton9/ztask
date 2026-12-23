@@ -28,21 +28,15 @@ pub const ErrorContext = struct {
 
 /// Owns its ID so clients can match events after the task is unloaded.
 pub const ResolvedTask = struct {
-    id_value: u64,
-    id_buf: [Id.MAX_LEN]u8 = undefined,
-    id_len: u8,
+    id: Id,
     has_trigger: bool,
     has_remote_jobs: bool,
     remote_attach: bool,
-
-    pub fn id(self: *const ResolvedTask) []const u8 {
-        return self.id_buf[0..self.id_len];
-    }
 };
 
 pub fn find(tasks: []const ResolvedTask, task_id: u64) ?*const ResolvedTask {
     for (tasks) |*task| {
-        if (task.id_value == task_id) return task;
+        if (task.id.value == task_id) return task;
     }
     return null;
 }
@@ -91,16 +85,12 @@ pub fn resolve(
         .diagnostic = if (options.context) |ctx| &ctx.trigger else null,
     });
 
-    const id = task.id.fmt();
-    var result: ResolvedTask = .{
-        .id_value = task.id.value,
-        .id_len = @intCast(id.len),
+    return .{ .selected = .{
+        .id = task.id,
         .has_trigger = task.hasTriggers(),
         .has_remote_jobs = has_remote_jobs,
         .remote_attach = if (attached) |job| job.run_on == .remote else false,
-    };
-    @memcpy(result.id_buf[0..id.len], id);
-    return .{ .selected = result };
+    } };
 }
 
 const TestEnv = @import("testing/utils.zig").TestEnv;
@@ -119,11 +109,11 @@ test "resolve relative path and skip the same ID before applying triggers twice"
 
     const options: Options = .{ .cwd = env.path, .triggers = &.{.{ .watch = "." }} };
     const first = (try resolve(tm, .{ .path = "local.yml" }, &.{}, options)).selected;
-    try testing.expectEqualStrings("local-task", first.id());
+    try testing.expectEqualStrings("local-task", first.id.fmt());
     try testing.expect(first.has_trigger and !first.has_remote_jobs);
-    const duplicate = try resolve(tm, .{ .id = first.id() }, &.{first}, options);
+    const duplicate = try resolve(tm, .{ .id = first.id.fmt() }, &.{first}, options);
     try testing.expectEqualStrings("Local", duplicate.duplicate);
-    const task = try tm.loadTaskWithId(first.id(), null);
+    const task = try tm.loadTaskWithId(first.id.fmt(), null);
     try testing.expectEqual(1, task.triggers.items.len);
     try testing.expectEqualStrings(env.path, task.triggers.items[0].watch.path);
 }
@@ -181,5 +171,5 @@ test "resolution recovers after missing IDs and invalid triggers" {
     const valid = (try resolve(tm, .{ .path = path }, &.{}, .{ .context = &ctx })).selected;
     try testing.expect(ctx.trigger == .none);
     try testing.expect(!valid.has_trigger);
-    try testing.expectEqualStrings((try tm.loadTaskWithId(valid.id(), null)).id.fmt(), valid.id());
+    try testing.expectEqualStrings((try tm.loadTaskWithId(valid.id.fmt(), null)).id.fmt(), valid.id.fmt());
 }
