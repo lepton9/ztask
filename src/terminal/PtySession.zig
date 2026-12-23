@@ -5,10 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Ring = @import("Ring.zig");
-const Child = switch (builtin.os.tag) {
-    .linux => @import("linux/Pty.zig"),
-    else => @import("unsupported.zig").Pty,
-};
+const Child = @import("backend.zig").Pty;
 const Wake = Child.Wake;
 const Self = @This();
 

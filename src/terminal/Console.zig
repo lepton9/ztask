@@ -1,10 +1,7 @@
 //! Local console in raw mode.
 
 const Size = @import("types.zig").Size;
-const Backend = switch (@import("builtin").os.tag) {
-    .linux => @import("linux/Console.zig"),
-    else => @import("unsupported.zig").Console,
-};
+const Backend = @import("backend.zig").Console;
 const Self = @This();
 
 backend: Backend,
