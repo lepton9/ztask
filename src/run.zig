@@ -10,7 +10,7 @@ const task_types = @import("types/task.zig");
 
 const Id = task_types.Id;
 const Task = task_types.Task;
-const Trigger = task_types.Trigger;
+const temp_triggers = @import("temp_triggers.zig");
 
 const ParseDiag = parse.ParseDiag;
 const ParseError = parse.ParseError;
@@ -247,17 +247,7 @@ pub const RunOptions = struct {
     diagnostics: ?*GenericDiagnostics = null,
 };
 
-/// A temporary trigger injected from the command line.
-pub const TempTrigger = union(enum) {
-    /// Run the task when the file or directory changes.
-    watch: []const u8,
-    /// Run when the file/directory or any subdirectory changes.
-    watch_recursive: []const u8,
-    /// Run daily at the given time (UTC).
-    time: []const u8,
-    /// Run at fixed intervals.
-    interval: []const u8,
-};
+pub const TempTrigger = temp_triggers.TempTrigger;
 
 /// A task tracked by the `runTask` event loop.
 const SelectedTask = struct {
@@ -390,7 +380,18 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         }
 
         // Inject the command line triggers into the task
-        injectTriggers(io, gpa, task, options.triggers, options.diagnostics) catch |err| {
+        var diag: temp_triggers.Diagnostic = .none;
+        temp_triggers.apply(io, gpa, task, options.triggers, .{ .diagnostic = &diag }) catch |cause| {
+            const err = if (options.diagnostics) |d| switch (diag) {
+                .none => cause,
+                .duplicate => d.failf(gpa, cause, "Task '{s}' already has the same trigger", .{task.name}),
+                .invalid_time => |input| d.failf(
+                    gpa,
+                    cause,
+                    "Invalid --{s} value '{s}' (expected hh:mm[:ss[.ms]])",
+                    .{ @tagName(input.kind), input.value },
+                ),
+            } else cause;
             if (single) return err;
             reportTaskError(io, select, options.diagnostics, err);
             if (options.diagnostics) |d| d.deinit(gpa);
@@ -546,74 +547,6 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     try out.flush();
     if (start_failed) return error.TaskStartFailed;
     return;
-}
-
-/// Inject temporary triggers into the task.
-fn injectTriggers(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    task: *Task,
-    triggers: []const TempTrigger,
-    diagnostics: ?*GenericDiagnostics,
-) !void {
-    if (triggers.len == 0) return;
-    try task.resolveWatchPaths(io, gpa);
-
-    var staged: std.ArrayListUnmanaged(Trigger) = .empty;
-    defer staged.deinit(gpa);
-    errdefer for (staged.items) |t| t.deinit(gpa);
-
-    for (triggers) |cli_trigger| {
-        const trigger: Trigger = switch (cli_trigger) {
-            .watch, .watch_recursive => |raw_path| .{
-                .watch = .{
-                    // Resolve against the working directory
-                    .path = try task_types.normalizePath(io, gpa, raw_path, .{}),
-                    .recursive = cli_trigger == .watch_recursive,
-                },
-            },
-            .time, .interval => |str| blk: {
-                const value = parse.parseTime(str) catch |err| {
-                    const d = diagnostics orelse return err;
-                    return d.failf(
-                        gpa,
-                        err,
-                        "Invalid --{s} value '{s}' (expected hh:mm[:ss[.ms]])",
-                        .{ @tagName(std.meta.activeTag(cli_trigger)), str },
-                    );
-                };
-                break :blk if (cli_trigger == .time)
-                    Trigger{ .time = value }
-                else
-                    Trigger{ .interval = value };
-            },
-        };
-
-        // Reject triggers that duplicate the task's own triggers or other
-        // staged triggers of this call.
-        const duplicate = blk: {
-            for (task.triggers.items) |existing| {
-                if (existing.eql(trigger)) break :blk true;
-            }
-            for (staged.items) |existing| {
-                if (existing.eql(trigger)) break :blk true;
-            }
-            break :blk false;
-        };
-        if (duplicate) {
-            trigger.deinit(gpa);
-            if (diagnostics) |d| return d.failf(
-                gpa,
-                error.DuplicateTrigger,
-                "Task '{s}' already has the same trigger",
-                .{task.name},
-            );
-            return error.DuplicateTrigger;
-        }
-        try staged.append(gpa, trigger);
-    }
-
-    try task.triggers.appendSlice(gpa, staged.items);
 }
 
 /// Handle a single task event and print the verbose status lines.

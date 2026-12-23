@@ -74,9 +74,9 @@ pub const Task = struct {
     pub fn resolveWatchPaths(self: *Task, io: std.Io, gpa: std.mem.Allocator) !void {
         for (self.triggers.items) |*t| {
             if (t.* != .watch) continue;
-            const resolved = try normalizePath(io, gpa, t.watch.path, .{ .base = self.cwd });
+            const resolved = try t.watch.resolve(io, gpa, self.cwd);
             gpa.free(t.watch.path);
-            t.watch.path = resolved;
+            t.watch = resolved;
         }
     }
 
@@ -327,6 +327,14 @@ pub const Trigger = union(enum) {
         path: []const u8,
         /// If `path` is a directory, watch all subdirectories too.
         recursive: bool = false,
+
+        /// Return an owned copy with the path resolved against base.
+        pub fn resolve(self: WatchSpec, io: std.Io, gpa: std.mem.Allocator, base: ?[]const u8) !WatchSpec {
+            return .{
+                .path = try normalizePath(io, gpa, self.path, .{ .base = base }),
+                .recursive = self.recursive,
+            };
+        }
     };
 
     /// Check if the two triggers are equal. Watch paths are compared

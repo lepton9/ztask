@@ -25,6 +25,7 @@ const expectEqualStrings = std.testing.expectEqualStrings;
 test {
     _ = manager;
     _ = run;
+    _ = @import("temp_triggers.zig");
     _ = @import("remote/glob.zig");
     _ = @import("remote/workspace.zig");
     _ = @import("remote/sync.zig");
