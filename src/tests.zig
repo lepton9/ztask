@@ -1,32 +1,40 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const parse = @import("parse.zig");
-const manager = @import("taskmanager.zig");
+const core = @import("root.zig");
+const parse = core.parse;
 const data = @import("data.zig");
-const snap = @import("snapshot.zig");
+const snap = core.snapshot;
 const run = @import("run.zig");
 const remote_agent = @import("remote/remote_agent.zig");
 const remote_manager = @import("remote/remote_manager.zig");
-const task_types = @import("types/task.zig");
+const task_types = core.task;
 const protocol = @import("remote/protocol.zig");
 const sync = @import("remote/sync.zig");
 const testutil = @import("testing/utils.zig");
-const GenericDiagnostics = @import("diagnostics.zig").GenericDiagnostics;
+const GenericDiagnostics = core.diagnostics.GenericDiagnostics;
 const Scheduler = @import("scheduler/scheduler.zig").Scheduler;
 
 const TestEnv = testutil.TestEnv;
-const TaskManager = manager.TaskManager;
+const TaskManager = core.TaskManager;
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
+test "core" {
+    _ = core.submission.resolve;
+    _ = core.submission.start;
+    _ = core.temp_triggers.TempTrigger;
+    _ = TaskManager.Event;
+    _ = core.AttachJob;
+    _ = core.BeginTaskOptions;
+    _ = core.Terminal;
+    _ = core.TerminalSize;
+}
+
 test {
-    _ = manager;
     _ = run;
-    _ = @import("temp_triggers.zig");
-    _ = @import("submission.zig");
     _ = @import("terminal/LocalConsole.zig");
     _ = @import("remote/glob.zig");
     _ = @import("remote/workspace.zig");
