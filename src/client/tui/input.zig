@@ -64,6 +64,10 @@ pub fn InputLoop(T: type) type {
             return self.loop.nextEvent();
         }
 
+        pub fn tryPostEvent(self: *@This(), event: T) !bool {
+            return self.loop.tryPostEvent(event);
+        }
+
         pub fn postEvent(self: *@This(), event: T) !void {
             return self.loop.postEvent(event);
         }

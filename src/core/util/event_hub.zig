@@ -10,14 +10,24 @@ pub fn EventHub(comptime T: type) type {
     return struct {
         const Hub = @This();
 
-        /// Max notify callbacks deferred past the publish lock.
-        const max_deferred_notifies = 8;
-
         io: std.Io,
         gpa: std.mem.Allocator,
+        /// Guards registration and callback state. Released while user
+        /// callbacks run.
         mutex: std.Io.Mutex = .init,
         subscribers: std.ArrayList(*Subscriber) = .empty,
         stopped: bool = false,
+
+        /// Subscribers awaiting callbacks, with one node per subscriber.
+        ready: std.DoublyLinkedList = .{},
+        /// Subscriber whose callback is in flight.
+        current: ?*Subscriber = null,
+        /// Thread draining the ready list.
+        dispatcher: ?std.Thread.Id = null,
+        /// Incremented after each callback returns.
+        completed: u64 = 0,
+        /// Wakes all threads waiting for a change in completed.
+        callback_done: std.Io.Condition = .init,
 
         /// The caller owns the handle. The hub borrows it until close.
         pub const Subscriber = struct {
@@ -26,8 +36,18 @@ pub fn EventHub(comptime T: type) type {
             /// Internal storage for the events.
             queue: MutexQueue(T),
 
+            /// Callback and borrowed context for future notifications.
+            notify: ?Notify = null,
+            /// Callback invocations awaiting dispatch.
+            pending: usize = 0,
+            /// Linked into the hub's ready list exactly when pending is nonzero.
+            link: std.DoublyLinkedList.Node = .{},
+            /// Removed from the subscriber list.
+            detached: bool = false,
+
             /// Idempotently detach and wake all readers. Already queued events
-            /// remain available.
+            /// remain available. Waits for an active callback unless called
+            /// by that callback, which must keep its context alive until return.
             pub fn close(self: *Subscriber) void {
                 if (self.hub.load(.acquire)) |hub| hub.unsubscribe(self);
             }
@@ -36,8 +56,11 @@ pub fn EventHub(comptime T: type) type {
                 return self.queue.isClosed();
             }
 
+            /// Release once readers have finished. Never destroy the handle
+            /// from its own callback. Use close there and deinit afterward.
             pub fn deinit(self: *Subscriber) void {
                 self.close();
+                std.debug.assert(self.hub.load(.acquire) == null);
                 // A closed queue cannot wait or hit a cancellation point.
                 while (self.queue.popBlocking()) |event| event.deinit(self.gpa);
                 self.queue.deinit(self.gpa);
@@ -59,17 +82,36 @@ pub fn EventHub(comptime T: type) type {
                 return self.queue.len();
             }
 
-            /// Set a callback that is invoked on new events. Ignored after close.
+            /// Replace the wake callback and cancel pending calls to the
+            /// old context.
             pub fn setNotify(self: *Subscriber, notify: ?Notify) void {
                 const hub = self.hub.load(.acquire) orelse return;
                 hub.mutex.lockUncancelable(hub.io);
                 defer hub.mutex.unlock(hub.io);
-                if (self.hub.load(.monotonic) != null) self.queue.setNotify(notify);
+                if (!self.detached) {
+                    self.cancelPending(hub);
+                    self.notify = notify;
+                }
+                hub.waitForCallback(self);
             }
 
-            fn detach(self: *Subscriber) void {
+            fn cancelPending(self: *Subscriber, hub: *Hub) void {
+                if (self.pending != 0) hub.ready.remove(&self.link);
+                self.pending = 0;
+            }
+
+            fn detach(self: *Subscriber, hub: *Hub) void {
+                self.cancelPending(hub);
+                self.notify = null;
+                self.detached = true;
                 self.queue.close();
-                self.hub.store(null, .release);
+                if (hub.current != self) self.hub.store(null, .release);
+            }
+
+            fn schedule(self: *Subscriber, hub: *Hub) void {
+                if (self.notify == null) return;
+                if (self.pending == 0) hub.ready.append(&self.link);
+                self.pending += 1;
             }
         };
 
@@ -77,17 +119,21 @@ pub fn EventHub(comptime T: type) type {
             return .{ .io = io, .gpa = gpa };
         }
 
+        /// Requires exclusive ownership after all publishers have returned.
         pub fn deinit(self: *@This()) void {
             self.close();
+            std.debug.assert(self.current == null);
             self.subscribers.deinit(self.gpa);
         }
 
-        /// Permanently stop delivery and wake readers.
+        /// Permanently stop delivery, wake readers and cancel pending callbacks.
+        /// Waits for the running callback unless called by that callback.
         pub fn close(self: *@This()) void {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             self.stopped = true;
-            while (self.subscribers.pop()) |subscriber| subscriber.detach();
+            while (self.subscribers.pop()) |subscriber| subscriber.detach(self);
+            if (self.current) |subscriber| self.waitForCallback(subscriber);
         }
 
         /// Subscribe to future events. The caller must deinit the handle.
@@ -111,17 +157,16 @@ pub fn EventHub(comptime T: type) type {
             for (self.subscribers.items, 0..) |item, i| {
                 if (item == subscriber) {
                     _ = self.subscribers.swapRemove(i);
-                    subscriber.detach();
-                    return;
+                    subscriber.detach(self);
+                    break;
                 }
             }
+            self.waitForCallback(subscriber);
         }
 
-        /// Publish an event to all subscribers.
+        /// Publish an owned event. Concurrent and nested publishes may return
+        /// before their callbacks run. One publisher runs callbacks serially.
         pub fn publish(self: *@This(), event: T) void {
-            var deferred: [max_deferred_notifies]Notify = undefined;
-            var deferred_len: usize = 0;
-
             self.mutex.lockUncancelable(self.io);
 
             if (self.subscribers.items.len == 0) {
@@ -138,7 +183,7 @@ pub fn EventHub(comptime T: type) type {
                     event.deinit(self.gpa);
                     return;
                 };
-                recordNotify(subscriber, &deferred, &deferred_len);
+                subscriber.schedule(self);
             } else {
                 for (self.subscribers.items) |subscriber| {
                     const copy = event.clone(self.gpa) catch continue;
@@ -146,28 +191,40 @@ pub fn EventHub(comptime T: type) type {
                         copy.deinit(self.gpa);
                         continue;
                     };
-                    recordNotify(subscriber, &deferred, &deferred_len);
+                    subscriber.schedule(self);
                 }
                 event.deinit(self.gpa);
             }
+            if (self.current == null and self.ready.first != null) self.dispatch();
             self.mutex.unlock(self.io);
-
-            for (deferred[0..deferred_len]) |notify| notify.callback(notify.ptr);
         }
 
-        /// Record the notify callback of a subscriber.
-        fn recordNotify(
-            subscriber: *Subscriber,
-            deferred: []Notify,
-            deferred_len: *usize,
-        ) void {
-            const notify = subscriber.queue.notify orelse return;
-            if (deferred_len.* < deferred.len) {
-                deferred[deferred_len.*] = notify;
-                deferred_len.* += 1;
-                return;
+        /// Called with the hub mutex held.
+        fn waitForCallback(self: *Hub, subscriber: *Subscriber) void {
+            if (self.current != subscriber or self.dispatcher == std.Thread.getCurrentId()) return;
+            const before = self.completed;
+            while (self.completed == before)
+                self.callback_done.waitUncancelable(self.io, &self.mutex);
+        }
+
+        /// Notify the subscribers. Enter and leave with mutex held.
+        fn dispatch(self: *Hub) void {
+            self.dispatcher = std.Thread.getCurrentId();
+            defer self.dispatcher = null;
+            while (self.ready.popFirst()) |node| {
+                const sub: *Subscriber = @fieldParentPtr("link", node);
+                sub.pending -= 1;
+                if (sub.pending != 0) self.ready.append(node);
+                const notify = sub.notify.?;
+                self.current = sub;
+                self.mutex.unlock(self.io);
+                notify.callback(notify.ptr);
+                self.mutex.lockUncancelable(self.io);
+                self.current = null;
+                if (sub.detached) sub.hub.store(null, .release);
+                self.completed +%= 1;
+                self.callback_done.broadcast(self.io);
             }
-            notify.callback(notify.ptr);
         }
     };
 }
@@ -344,4 +401,165 @@ test "subscriber churn during publication leaves a steady reader intact" {
         }
     }
     try std.testing.expectEqual(256, steady.len());
+}
+
+test "all callbacks can close their own subscription beyond eight listeners" {
+    const Hub = EventHub(TestEvent);
+    const Listener = struct {
+        sub: *Hub.Subscriber,
+        calls: usize = 0,
+
+        fn wake(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.sub.close();
+        }
+    };
+    var hub = Hub.init(std.testing.io, std.testing.allocator);
+    defer hub.deinit();
+    var listeners: [32]Listener = undefined;
+    var count: usize = 0;
+    defer for (listeners[0..count]) |listener| listener.sub.deinit();
+    for (&listeners) |*listener| {
+        listener.* = .{ .sub = try hub.subscribe() };
+        count += 1;
+        listener.sub.setNotify(.{ .ptr = listener, .callback = Listener.wake });
+    }
+
+    hub.publish(.{ .data = &.{} });
+    for (listeners) |listener| {
+        try std.testing.expectEqual(1, listener.calls);
+        try std.testing.expect(listener.sub.isClosed());
+        try std.testing.expectEqual(1, listener.sub.len());
+    }
+}
+
+test "nested publication queues callbacks and disabling a pending callback preserves events" {
+    const Hub = EventHub(TestEvent);
+    const Context = struct {
+        hub: *Hub,
+        other: *Hub.Subscriber,
+        calls: usize = 0,
+        other_calls: usize = 0,
+        inside: bool = false,
+
+        fn wake(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!self.inside);
+            self.inside = true;
+            defer self.inside = false;
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.hub.publish(.{ .data = &.{} });
+                self.hub.publish(.{ .data = &.{} });
+                self.other.setNotify(null);
+            }
+        }
+
+        fn otherWake(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.other_calls += 1;
+        }
+    };
+    var hub = Hub.init(std.testing.io, std.testing.allocator);
+    defer hub.deinit();
+    const first = try hub.subscribe();
+    defer first.deinit();
+    const second = try hub.subscribe();
+    defer second.deinit();
+    var ctx: Context = .{ .hub = &hub, .other = second };
+    first.setNotify(.{ .ptr = &ctx, .callback = Context.wake });
+    second.setNotify(.{ .ptr = &ctx, .callback = Context.otherWake });
+    hub.publish(.{ .data = &.{} });
+    try std.testing.expectEqual(3, ctx.calls);
+    try std.testing.expectEqual(0, ctx.other_calls);
+    try std.testing.expectEqual(3, second.len());
+}
+
+test "callback removal, unsubscribe and shutdown wait for an active callback" {
+    const Hub = EventHub(TestEvent);
+    const Context = struct {
+        hub: *Hub,
+        sub: *Hub.Subscriber,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        finished: std.Io.Event = .unset,
+        action: enum { clear, unsubscribe, shutdown },
+
+        fn wake(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered.set(self.hub.io);
+            self.release.waitUncancelable(self.hub.io);
+        }
+
+        fn stop(self: *@This()) void {
+            switch (self.action) {
+                .clear => self.sub.setNotify(null),
+                .unsubscribe => self.sub.close(),
+                .shutdown => self.hub.close(),
+            }
+            self.finished.set(self.hub.io);
+        }
+    };
+    const io = std.testing.io;
+    for (std.enums.values(@FieldType(Context, "action"))) |action| {
+        var hub = Hub.init(io, std.testing.allocator);
+        defer hub.deinit();
+        const sub = try hub.subscribe();
+        defer sub.deinit();
+        var ctx: Context = .{ .hub = &hub, .sub = sub, .action = action };
+        sub.setNotify(.{ .ptr = &ctx, .callback = Context.wake });
+        {
+            const publisher = try std.Thread.spawn(.{}, Hub.publish, .{ &hub, TestEvent{ .data = &.{} } });
+            defer publisher.join();
+            errdefer ctx.release.set(io);
+            try ctx.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            const stopper = try std.Thread.spawn(.{}, Context.stop, .{&ctx});
+            defer stopper.join();
+            defer ctx.release.set(io);
+            for (0..1000) |_| {
+                try std.testing.expect(!ctx.finished.isSet());
+                if (hub.callback_done.state.load(.acquire).waiters != 0) break;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            } else return error.CallbackWaitDidNotStart;
+        }
+        try std.testing.expect(ctx.finished.isSet());
+        try std.testing.expectEqual(action != .clear, sub.isClosed());
+        hub.publish(.{ .data = &.{} });
+        try std.testing.expectEqual(@as(usize, if (action == .clear) 2 else 1), sub.len());
+    }
+}
+
+test "callback can replace itself and its replacement can shut down the hub" {
+    const Hub = EventHub(TestEvent);
+    const Context = struct {
+        hub: *Hub,
+        sub: *Hub.Subscriber,
+        calls: usize = 0,
+
+        fn replace(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.sub.setNotify(.{ .ptr = ptr, .callback = shutdown });
+            self.hub.publish(.{ .data = &.{} });
+        }
+
+        fn shutdown(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.hub.publish(.{ .data = &.{} });
+            self.hub.close();
+        }
+    };
+    var hub = Hub.init(std.testing.io, std.testing.allocator);
+    defer hub.deinit();
+    const sub = try hub.subscribe();
+    defer sub.deinit();
+    var ctx: Context = .{ .hub = &hub, .sub = sub };
+    sub.setNotify(.{ .ptr = &ctx, .callback = Context.replace });
+    hub.publish(.{ .data = &.{} });
+    try std.testing.expectEqual(2, ctx.calls);
+    try std.testing.expectEqual(3, sub.len());
+    try std.testing.expect(sub.isClosed());
+    try std.testing.expectError(error.HubStopped, hub.subscribe());
 }

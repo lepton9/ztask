@@ -335,26 +335,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         wake,
     };
 
-    // State for waking the event loop. Only one `.wake` event is kept in flight.
-    const WakeState = struct {
-        const Self = @This();
-
-        input: *InputLoop(Event),
-        pending: std.atomic.Value(bool) = .init(false),
-
-        /// Post a wake unless one is already in flight.
-        fn post(self: *Self) void {
-            if (self.pending.swap(true, .acq_rel)) return;
-            self.input.postEvent(.wake) catch {
-                self.pending.store(false, .release);
-            };
-        }
-
-        /// Re-arm after a wake was consumed.
-        fn consume(self: *Self) void {
-            self.pending.store(false, .release);
-        }
-    };
+    const WakeState = InputWake(InputLoop(Event));
 
     // Wake an event loop waiting for events.
     const wakeLoop = struct {
@@ -435,21 +416,11 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         if (input_loop) |l| {
             const event = l.nextEvent() catch break;
             switch (event) {
-                .key_press => |key| {
-                    if (!key.matches('c', .{ .ctrl = true })) continue;
-                    break;
-                },
-                .wake => {
-                    wake_state.consume();
-                    try drainRunEvents(
-                        gpa,
-                        events,
-                        out,
-                        started,
-                        options.verbose,
-                    );
-                },
+                .key_press => |key| if (key.matches('c', .{ .ctrl = true })) break,
+                .wake => {},
             }
+            if (!wake_state.consume()) continue;
+            try drainRunEvents(gpa, events, out, started, options.verbose);
         } else {
             // Block until the next event arrives, then drain the rest
             const event = events.next() orelse break;
@@ -1635,6 +1606,7 @@ test "run_waits_for_triggered_task" {
     try expect(runner.err == null);
     try expect(try taskRunCount(&env, "101") == 1);
 }
+
 test "run_keepalive_failed_triggered_task" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -1669,4 +1641,44 @@ test "run_keepalive_failed_triggered_task" {
     }));
     // The valid task without a trigger ran to completion
     try expect(try taskRunCount(&env, "209") == 1);
+}
+
+/// Coalesce wakeups without waiting for input queue space.
+fn InputWake(comptime Input: type) type {
+    return struct {
+        input: *Input,
+        pending: std.atomic.Value(bool) = .init(false),
+
+        fn post(self: *@This()) void {
+            if (self.pending.swap(true, .acq_rel)) return;
+            _ = self.input.tryPostEvent(.wake) catch {
+                self.pending.store(false, .release);
+            };
+        }
+
+        fn consume(self: *@This()) bool {
+            return self.pending.swap(false, .acq_rel);
+        }
+    };
+}
+
+test "full input queue preserves a pending wake and rearms after input" {
+    const Input = struct {
+        attempts: usize = 0,
+
+        fn tryPostEvent(self: *@This(), _: enum { wake }) !bool {
+            self.attempts += 1;
+            return self.attempts > 1;
+        }
+    };
+    var input: Input = .{};
+    var wake: InputWake(Input) = .{ .input = &input };
+    wake.post();
+    wake.post();
+    try std.testing.expectEqual(1, input.attempts);
+    try std.testing.expect(wake.consume());
+    try std.testing.expect(!wake.consume());
+    wake.post();
+    try std.testing.expectEqual(2, input.attempts);
+    try std.testing.expect(wake.consume());
 }
