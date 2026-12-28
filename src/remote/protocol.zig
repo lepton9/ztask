@@ -367,7 +367,7 @@ pub const JobEndMsg = struct {
     message: ?[]const u8 = null,
 };
 
-pub const TerminalSize = @import("../terminal/types.zig").Size;
+pub const TerminalSize = @import("terminal_backend").Size;
 pub const TerminalConfig = struct { term: []const u8 };
 pub const TerminalData = struct { job_id: u64, data: []const u8 };
 pub const TerminalResize = struct { job_id: u64, size: TerminalSize };

@@ -1,5 +1,5 @@
 const std = @import("std");
-const core = @import("../root.zig");
+const core = @import("ztask");
 const data = core.data;
 const date = core.date;
 const task_types = core.task;

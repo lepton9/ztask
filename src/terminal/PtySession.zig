@@ -5,12 +5,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Ring = @import("Ring.zig");
-const Child = @import("backend.zig").Pty;
+const Child = @import("terminal_backend").Pty;
 const Wake = Child.Wake;
 const Self = @This();
 
-pub const supported = Child != @import("unsupported.zig").Pty;
-pub const Size = @import("types.zig").Size;
+pub const supported = @import("terminal_backend").pty_supported;
+pub const Size = @import("terminal_backend").Size;
 pub const input_capacity = 64 * 1024;
 // Drain queued output after the step exits, even if a descendant keeps writing.
 const final_drain_limit = 64 * 1024;

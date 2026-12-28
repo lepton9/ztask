@@ -1,5 +1,5 @@
 const std = @import("std");
-const core = @import("root.zig");
+const core = @import("ztask");
 const data = core.data;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -1288,7 +1288,12 @@ pub fn inErrorSet(err: anyerror, comptime E: type) bool {
     return false;
 }
 
-const TestEnv = @import("testing/utils.zig").TestEnv;
+test {
+    _ = LocalConsole;
+    _ = human;
+}
+
+const TestEnv = core.testing.TestEnv;
 
 const expect = std.testing.expect;
 const expectError = std.testing.expectError;

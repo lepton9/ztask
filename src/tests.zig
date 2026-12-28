@@ -4,7 +4,6 @@ const core = @import("root.zig");
 const parse = core.parse;
 const data = @import("data.zig");
 const snap = core.snapshot;
-const run = @import("run.zig");
 const remote_agent = @import("remote/remote_agent.zig");
 const remote_manager = @import("remote/remote_manager.zig");
 const task_types = core.task;
@@ -34,8 +33,6 @@ test "core" {
 }
 
 test {
-    _ = run;
-    _ = @import("terminal/LocalConsole.zig");
     _ = @import("remote/glob.zig");
     _ = @import("remote/workspace.zig");
     _ = @import("remote/sync.zig");

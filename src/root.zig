@@ -14,7 +14,7 @@ pub const parse = @import("parse.zig");
 pub const diagnostics = @import("diagnostics.zig");
 
 pub const Terminal = @import("terminal/Terminal.zig");
-pub const TerminalSize = @import("terminal/types.zig").Size;
+pub const TerminalSize = @import("terminal_backend").Size;
 
 pub const RemoteAgent = @import("remote/remote_agent.zig").RemoteAgent;
 const remote = @import("remote/remote_manager.zig");
@@ -44,3 +44,12 @@ pub const data = struct {
     pub const fileExists = storage.fileExists;
     pub const fileHash = storage.fileHash;
 };
+
+/// Shared fixtures for the client test suite.
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const TestEnv = @import("testing/utils.zig").TestEnv;
+} else struct {};
+
+test {
+    _ = @import("tests.zig");
+}

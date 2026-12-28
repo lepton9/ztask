@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vaxis = @import("vaxis");
-const Notify = @import("../root.zig").Notify;
+const Notify = @import("ztask").Notify;
 
 /// Restore normal output behavior.
 fn setupInputTty(tty: *vaxis.Tty) !void {

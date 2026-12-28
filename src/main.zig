@@ -41,3 +41,7 @@ pub fn main(init: std.process.Init) !void {
     defer cli.deinit(gpa);
     try runCmd(io, gpa, init.environ_map, init.minimal.args, cli);
 }
+
+test {
+    _ = @import("run.zig");
+}

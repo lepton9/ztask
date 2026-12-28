@@ -1,5 +1,5 @@
 const std = @import("std");
-const date = @import("root.zig").date;
+const date = @import("ztask").date;
 
 pub const AppLogger = @This();
 

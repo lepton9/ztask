@@ -9,10 +9,12 @@
             .hash = "zig_yaml-0.3.0-C1161pXeAgAPX3JOfru3k2H9P68LgLr72stoSRmyHBcq",
         },
         .zcli = .{
+            .lazy = true,
             .url = "git+https://github.com/lepton9/zcli.git#fbf979de1c1ce244d9f32dce7e46ef679b8a72c9",
             .hash = "zcli-0.4.2-Of3s8bBEAgDGS_hdGvS2LDT3L6BWFPvd8f0b65muz93z",
         },
         .vaxis = .{
+            .lazy = true,
             .url = "git+https://github.com/rockorager/libvaxis.git#82f1d16f9c8cdc1877e24598769aec7e7f330737",
             .hash = "vaxis-0.6.0-BWNV_Hh7EgAiadAe7Vtm0kKcNp_Y1cNvize4Wy4RRb_2",
         },

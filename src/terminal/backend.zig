@@ -8,3 +8,9 @@ const backend = switch (@import("builtin").os.tag) {
 
 pub const Console = backend.Console;
 pub const Pty = backend.Pty;
+pub const Size = @import("types.zig").Size;
+pub const pty_supported = Pty != @import("unsupported.zig").Pty;
+
+test {
+    _ = Pty;
+}

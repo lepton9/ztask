@@ -1,4 +1,4 @@
-const snap = @import("../root.zig").snapshot;
+const snap = @import("ztask").snapshot;
 
 /// Snapshot of the current state.
 pub const UiSnapshot = struct {

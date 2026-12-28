@@ -1,6 +1,6 @@
 //! Borrowed endpoint for one foreground attachment at a time.
 
-const Size = @import("types.zig").Size;
+const Size = @import("terminal_backend").Size;
 const Self = @This();
 
 /// Borrowed TERM value sent with attached dispatches.

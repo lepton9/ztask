@@ -1,8 +1,8 @@
 //! Local console in raw mode.
 
 const std = @import("std");
-const Size = @import("types.zig").Size;
-const Backend = @import("backend.zig").Console;
+const Size = @import("terminal_backend").Size;
+const Backend = @import("terminal_backend").Console;
 const Self = @This();
 
 const CANCEL_ATTACHEMENT_KEY = 0x1d; // Ctrl+]

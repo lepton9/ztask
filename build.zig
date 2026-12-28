@@ -8,15 +8,15 @@ const targets: []const std.Target.Query = &.{
     .{ .cpu_arch = .aarch64, .os_tag = .windows },
 };
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const modules = Modules.init(b, target, optimize, true);
+    if (!b.isRoot()) return;
+
     const version = buildVersion(b);
-
-    const exe = setupExe(b, target, optimize, version);
+    const exe = try setupExe(b, target, optimize, version, modules);
     b.installArtifact(exe);
-
-    const tests = setupTests(b, target, optimize);
 
     // Run step
     const run_step = b.step("run", "Run the executable");
@@ -27,58 +27,82 @@ pub fn build(b: *std.Build) void {
 
     // Testing
     const test_step = b.step("test", "Run tests");
-    const run_tests = b.addRunArtifact(tests);
-    test_step.dependOn(&run_tests.step);
-    run_tests.addPassthruArgs();
+    const tests = setupTests(b, exe.root_module, modules);
+    for (tests) |suite| {
+        const run_tests = b.addRunArtifact(suite);
+        test_step.dependOn(&run_tests.step);
+        run_tests.addPassthruArgs();
+    }
 
     // CI
     const ci_step = b.step("ci", "Build for all platforms and run tests");
-    setupCi(b, ci_step, version);
+    try setupCi(b, ci_step, version);
     ci_step.dependOn(test_step);
 
     // Release
     const release_step = b.step("release", "Create release builds");
-    setupRelease(b, release_step, version);
+    try setupRelease(b, release_step, version);
 
     // Check step
     const check_step = b.step("check", "Check for compilation errors");
     check_step.dependOn(&exe.step);
-    check_step.dependOn(&tests.step);
+    for (tests) |suite| check_step.dependOn(&suite.step);
 }
+
+const Modules = struct {
+    core: *std.Build.Module,
+    terminal: *std.Build.Module,
+
+    fn init(
+        b: *std.Build,
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        publish: bool,
+    ) Modules {
+        const terminal = b.createModule(.{
+            .root_source_file = b.path("src/terminal/backend.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const deps = .{ .target = target, .optimize = optimize };
+        const options: std.Build.Module.CreateOptions = .{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "terminal_backend", .module = terminal },
+                .{ .name = "yaml", .module = b.dependency("yaml", deps).module("yaml") },
+                .{ .name = "nightwatch", .module = b.dependency("nightwatch", deps).module("nightwatch") },
+            },
+        };
+        // Only the requested target is exported to package consumers.
+        const core = if (publish) b.addModule("ztask", options) else b.createModule(options);
+        return .{ .core = core, .terminal = terminal };
+    }
+};
 
 fn setupExe(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     version: []const u8,
-) *std.Build.Step.Compile {
+    modules: Modules,
+) !*std.Build.Step.Compile {
     const options = b.addOptions();
     options.addOption([]const u8, "PROGRAM_NAME", @tagName(zon.name));
 
-    const yaml = b.dependency("yaml", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const yaml_mod = yaml.module("yaml");
-
-    const zcli = b.dependency("zcli", .{
+    const zcli = try b.dependencyLazy("zcli", .{
         .target = target,
         .optimize = optimize,
         .version_tag = version,
     });
     const zcli_mod = zcli.module("zcli");
 
-    const vaxis = b.dependency("vaxis", .{
+    const vaxis = try b.dependencyLazy("vaxis", .{
         .target = target,
         .optimize = optimize,
     });
     const vaxis_mod = vaxis.module("vaxis");
-
-    const nightwatch = b.dependency("nightwatch", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const nightwatch_mod = nightwatch.module("nightwatch");
 
     // Main executable
     const exe = b.addExecutable(.{
@@ -88,10 +112,10 @@ fn setupExe(
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "yaml", .module = yaml_mod },
+                .{ .name = "ztask", .module = modules.core },
                 .{ .name = "zcli", .module = zcli_mod },
                 .{ .name = "vaxis", .module = vaxis_mod },
-                .{ .name = "nightwatch", .module = nightwatch_mod },
+                .{ .name = "terminal_backend", .module = modules.terminal },
             },
         }),
     });
@@ -101,44 +125,34 @@ fn setupExe(
 
 fn setupTests(
     b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const yaml = b.dependency("yaml", .{ .target = target, .optimize = optimize });
-    const yaml_mod = yaml.module("yaml");
-    const nightwatch = b.dependency("nightwatch", .{ .target = target, .optimize = optimize });
-    const nightwatch_mod = nightwatch.module("nightwatch");
-
-    // Test module
-    const tests_mod = b.createModule(.{
-        .root_source_file = b.path("src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "yaml", .module = yaml_mod },
-            .{ .name = "nightwatch", .module = nightwatch_mod },
-        },
-    });
-    const tests = b.addTest(.{ .root_module = tests_mod });
-    return tests;
+    client: *std.Build.Module,
+    modules: Modules,
+) [3]*std.Build.Step.Compile {
+    return .{
+        b.addTest(.{ .name = "core-tests", .root_module = modules.core }),
+        b.addTest(.{ .name = "client-tests", .root_module = client }),
+        b.addTest(.{ .name = "terminal-tests", .root_module = modules.terminal }),
+    };
 }
 
-fn setupCi(b: *std.Build, step: *std.Build.Step, version: []const u8) void {
+fn setupCi(b: *std.Build, step: *std.Build.Step, version: []const u8) !void {
     for (targets) |t| {
         const target = b.resolveTargetQuery(t);
         const optimize: std.builtin.OptimizeMode = .Debug;
-        const exe = setupExe(b, target, optimize, version);
-        const tests = setupTests(b, target, optimize);
+        const modules = Modules.init(b, target, optimize, false);
+        const exe = try setupExe(b, target, optimize, version, modules);
+        const tests = setupTests(b, exe.root_module, modules);
         step.dependOn(&exe.step);
-        step.dependOn(&tests.step);
+        for (tests) |suite| step.dependOn(&suite.step);
     }
 }
 
-fn setupRelease(b: *std.Build, step: *std.Build.Step, version: []const u8) void {
+fn setupRelease(b: *std.Build, step: *std.Build.Step, version: []const u8) !void {
     for (targets) |t| {
         const target = b.resolveTargetQuery(t);
         const optimize: std.builtin.OptimizeMode = .ReleaseFast;
-        const exe = setupExe(b, target, optimize, version);
+        const modules = Modules.init(b, target, optimize, false);
+        const exe = try setupExe(b, target, optimize, version, modules);
 
         switch (t.os_tag.?) {
             .windows, .macos => {

@@ -1,5 +1,5 @@
 const std = @import("std");
-const core = @import("root.zig");
+const core = @import("ztask");
 const builtin = @import("builtin");
 const data = core.data;
 
