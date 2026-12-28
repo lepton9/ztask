@@ -1,10 +1,9 @@
 const std = @import("std");
 const queue = @import("queue.zig");
 const Notify = queue.Notify;
-const MutexQueue = queue.MutexQueue;
 
 /// `T` must provide functions:
-/// - `clone(Allocator) !T`
+/// - `clone(Allocator) Allocator.Error!T`
 /// - `deinit(Allocator) void`
 pub fn EventHub(comptime T: type) type {
     return struct {
@@ -17,6 +16,7 @@ pub fn EventHub(comptime T: type) type {
         mutex: std.Io.Mutex = .init,
         subscribers: std.ArrayList(*Subscriber) = .empty,
         stopped: bool = false,
+        totals: Stats = .{},
 
         /// Subscribers awaiting callbacks, with one node per subscriber.
         ready: std.DoublyLinkedList = .{},
@@ -28,6 +28,45 @@ pub fn EventHub(comptime T: type) type {
         completed: u64 = 0,
         /// Wakes all threads waiting for a change in completed.
         callback_done: std.Io.Condition = .init,
+
+        pub const Stats = struct {
+            /// Publications while open, including those without subscribers.
+            published: u64 = 0,
+            /// Successful enqueues across subscriptions, including replacements.
+            delivered: u64 = 0,
+            dropped_oldest: u64 = 0,
+            dropped_newest: u64 = 0,
+            /// Events published with no active subscribers.
+            no_listeners: u64 = 0,
+            allocation_failures: u64 = 0,
+            overflow_disconnects: u64 = 0,
+            active_subscribers: usize = 0,
+            peak_subscribers: usize = 0,
+        };
+
+        pub fn stats(self: *Hub) Stats {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var snapshot = self.totals;
+            snapshot.active_subscribers = self.subscribers.items.len;
+            return snapshot;
+        }
+
+        pub const CloseReason = enum { unsubscribed, hub_closed, overflow };
+        pub const ReceiveResult = union(enum) {
+            event: T,
+            lost: u64,
+            closed: CloseReason,
+        };
+
+        pub const SubscriberStats = struct {
+            queue: queue.QueueStats,
+            dropped: u64 = 0,
+            allocation_failures: u64 = 0,
+            /// Includes the event that caused an overflow disconnect.
+            loss_count: u64 = 0,
+            close_reason: ?CloseReason = null,
+        };
 
         pub const OverflowPolicy = enum {
             /// Evict the oldest queued event to keep the incoming event.
@@ -48,20 +87,36 @@ pub fn EventHub(comptime T: type) type {
 
         /// The caller owns the handle. The hub borrows it until close.
         pub const Subscriber = struct {
+            io: std.Io,
             gpa: std.mem.Allocator,
             hub: std.atomic.Value(?*Hub),
-            /// Internal storage for the events.
-            queue: MutexQueue(T),
+            /// Guards the backlog and delivery state.
+            mutex: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            backlog: queue.BoundedQueue(T),
+            delivery: DeliveryState = .{},
             overflow: OverflowPolicy,
 
             /// Callback and borrowed context for future notifications.
             notify: ?Notify = null,
-            /// Callback invocations awaiting dispatch.
-            pending: usize = 0,
-            /// Linked into the hub's ready list exactly when pending is nonzero.
+            /// Linked into the ready list.
+            pending: bool = false,
             link: std.DoublyLinkedList.Node = .{},
             /// Removed from the subscriber list.
             detached: bool = false,
+
+            const DeliveryState = struct {
+                dropped: u64 = 0,
+                allocation_failures: u64 = 0,
+                observed_loss: u64 = 0,
+                prefer_event: bool = false,
+                close_reason: ?CloseReason = null,
+
+                fn lossCount(self: *const DeliveryState) u64 {
+                    return self.dropped + self.allocation_failures +
+                        @as(u64, @intFromBool(self.close_reason == .overflow));
+                }
+            };
 
             /// Idempotently detach and wake all readers. Already queued events
             /// remain available. Waits for an active callback unless called
@@ -71,7 +126,7 @@ pub fn EventHub(comptime T: type) type {
             }
 
             pub fn isClosed(self: *Subscriber) bool {
-                return self.queue.isClosed();
+                return self.stats().close_reason != null;
             }
 
             /// Release once readers have finished. Never destroy the handle
@@ -80,20 +135,28 @@ pub fn EventHub(comptime T: type) type {
                 self.close();
                 std.debug.assert(self.hub.load(.acquire) == null);
                 // A closed queue cannot wait or hit a cancellation point.
-                while (self.queue.popBlocking()) |event| event.deinit(self.gpa);
-                self.queue.deinit(self.gpa);
+                while (self.backlog.pop()) |event| event.deinit(self.gpa);
+                self.backlog.deinit(self.gpa);
                 self.gpa.destroy(self);
             }
 
             /// Take ownership of the oldest queued event, if any.
             pub fn tryNext(self: *Subscriber) ?T {
-                return self.queue.pop();
+                self.mutex.lock(self.io) catch return null;
+                defer self.mutex.unlock(self.io);
+                return self.popEvent();
+            }
+
+            fn popEvent(self: *Subscriber) ?T {
+                const event = self.backlog.pop() orelse return null;
+                self.delivery.prefer_event = false;
+                return event;
             }
 
             /// Take ownership of the next event. Returns null on cancellation
             /// or once the subscription is closed and drained. Blocking.
             pub fn next(self: *Subscriber) ?T {
-                return self.queue.popBlocking();
+                return self.nextTimeout(.none) catch null;
             }
 
             /// Take ownership of the next event or return error.Timeout or
@@ -102,53 +165,176 @@ pub fn EventHub(comptime T: type) type {
                 self: *Subscriber,
                 timeout: std.Io.Timeout,
             ) std.Io.Condition.WaitTimeoutError!?T {
-                return self.queue.popTimeout(timeout);
+                return switch (try self.waitNext(timeout, false)) {
+                    .event => |event| event,
+                    .closed => null,
+                    .lost => unreachable,
+                };
             }
 
             pub fn len(self: *Subscriber) usize {
-                return self.queue.len();
+                return self.stats().queue.depth;
             }
 
-            /// Replace the wake callback and cancel pending calls to the
-            /// old context.
+            /// Available through detach until deinit. Reading stats never acknowledges loss.
+            pub fn stats(self: *Subscriber) SubscriberStats {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                return .{
+                    .queue = self.backlog.stats(),
+                    .dropped = self.delivery.dropped,
+                    .allocation_failures = self.delivery.allocation_failures,
+                    .loss_count = self.delivery.lossCount(),
+                    .close_reason = self.delivery.close_reason,
+                };
+            }
+
+            pub fn lossCount(self: *Subscriber) u64 {
+                return self.stats().loss_count;
+            }
+
+            /// Readers share one stream. Only receive methods acknowledge loss.
+            /// Loss is reported before the backlog without locating the gap.
+            /// The caller owns returned events.
+            pub fn receive(self: *Subscriber) error{Canceled}!ReceiveResult {
+                return self.receiveTimeout(.none) catch |err| switch (err) {
+                    error.Timeout => unreachable,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+
+            /// Null means the open stream has nothing ready.
+            pub fn tryReceive(self: *Subscriber) ?ReceiveResult {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                return self.takeReady(true);
+            }
+
+            pub fn receiveTimeout(
+                self: *Subscriber,
+                timeout: std.Io.Timeout,
+            ) std.Io.Condition.WaitTimeoutError!ReceiveResult {
+                return self.waitNext(timeout, true);
+            }
+
+            fn waitNext(
+                self: *Subscriber,
+                timeout: std.Io.Timeout,
+                comptime report_loss: bool,
+            ) std.Io.Condition.WaitTimeoutError!ReceiveResult {
+                const deadline = timeout.toDeadline(self.io);
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                while (true) {
+                    if (self.takeReady(report_loss)) |result| return result;
+                    try self.cond.waitTimeout(self.io, &self.mutex, deadline);
+                }
+            }
+
+            fn takeReady(self: *Subscriber, comptime report_loss: bool) ?ReceiveResult {
+                if (report_loss and !self.delivery.prefer_event) {
+                    const total = self.delivery.lossCount();
+                    const lost = total - self.delivery.observed_loss;
+                    self.delivery.observed_loss = total;
+                    if (lost != 0) {
+                        self.delivery.prefer_event = !self.backlog.empty();
+                        return .{ .lost = lost };
+                    }
+                }
+                if (self.popEvent()) |event| return .{ .event = event };
+                if (self.delivery.close_reason) |reason| return .{ .closed = reason };
+                return null;
+            }
+
+            /// Coalesced wake on delivery, loss or overflow disconnect.
             pub fn setNotify(self: *Subscriber, notify: ?Notify) void {
                 const hub = self.hub.load(.acquire) orelse return;
                 hub.mutex.lockUncancelable(hub.io);
                 defer hub.mutex.unlock(hub.io);
-                if (!self.detached) {
-                    self.cancelPending(hub);
-                    self.notify = notify;
-                }
+                if (!self.detached) self.notify = notify;
+                self.cancelPending(hub);
                 hub.waitForCallback(self);
             }
 
             fn cancelPending(self: *Subscriber, hub: *Hub) void {
-                if (self.pending != 0) hub.ready.remove(&self.link);
-                self.pending = 0;
+                if (self.pending) hub.ready.remove(&self.link);
+                self.pending = false;
+                self.releaseIfIdle(hub);
             }
 
-            fn detach(self: *Subscriber, hub: *Hub) void {
-                self.cancelPending(hub);
+            /// Under the hub mutex.
+            fn releaseIfIdle(self: *Subscriber, hub: *Hub) void {
+                if (!self.detached or self.pending or hub.current == self) return;
                 self.notify = null;
-                self.detached = true;
-                self.queue.close();
-                if (hub.current != self) self.hub.store(null, .release);
+                self.hub.store(null, .release);
             }
 
-            fn enqueue(self: *Subscriber, event: T) MutexQueue(T).AppendError!void {
-                switch (self.overflow) {
-                    .drop_oldest => {
-                        if (try self.queue.appendOrReplaceOldestNoNotify(self.gpa, event)) |old|
-                            old.deinit(self.gpa);
-                    },
-                    .drop_newest, .disconnect => try self.queue.appendNoNotify(self.gpa, event),
+            fn detach(self: *Subscriber, hub: *Hub, reason: CloseReason) void {
+                self.mutex.lockUncancelable(self.io);
+                self.detached = true;
+                self.delivery.close_reason = reason;
+                self.cond.broadcast(self.io);
+                self.mutex.unlock(self.io);
+                if (reason == .overflow) {
+                    self.schedule(hub);
+                    self.releaseIfIdle(hub);
+                } else self.cancelPending(hub);
+            }
+
+            fn allocationFailed(self: *Subscriber, hub: *Hub) void {
+                hub.totals.allocation_failures += 1;
+                self.delivery.allocation_failures += 1;
+                self.cond.broadcast(self.io);
+                self.schedule(hub);
+            }
+
+            const Outcome = enum { retained, transferred, disconnect };
+
+            /// Called under the hub mutex. Only the last subscriber may take
+            /// the original event.
+            fn deliver(self: *Subscriber, hub: *Hub, event: T, last: bool) Outcome {
+                var discarded: ?T = null;
+                defer if (discarded) |old| old.deinit(self.gpa);
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+
+                if (self.overflow != .drop_oldest and self.backlog.isFull()) {
+                    if (self.overflow == .disconnect) return .disconnect;
+                    hub.totals.dropped_newest += 1;
+                    self.delivery.dropped += 1;
+                    self.cond.broadcast(self.io);
+                    self.schedule(hub);
+                    return .retained;
                 }
+
+                const copy = if (last) event else event.clone(self.gpa) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        self.allocationFailed(hub);
+                        return .retained;
+                    },
+                };
+                discarded = self.backlog.append(self.gpa, copy, .replace_oldest) catch |err| switch (err) {
+                    error.Full => unreachable, // Capacity is positive.
+                    error.OutOfMemory => {
+                        if (!last) discarded = copy;
+                        self.allocationFailed(hub);
+                        return .retained;
+                    },
+                };
+                hub.totals.delivered += 1;
+                if (discarded != null) {
+                    hub.totals.dropped_oldest += 1;
+                    self.delivery.dropped += 1;
+                    self.cond.broadcast(self.io);
+                } else self.cond.signal(self.io);
+                self.schedule(hub);
+                return if (last) .transferred else .retained;
             }
 
             fn schedule(self: *Subscriber, hub: *Hub) void {
-                if (self.notify == null) return;
-                if (self.pending == 0) hub.ready.append(&self.link);
-                self.pending += 1;
+                if (self.notify == null or self.pending) return;
+                hub.ready.append(&self.link);
+                self.pending = true;
             }
         };
 
@@ -169,7 +355,12 @@ pub fn EventHub(comptime T: type) type {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             self.stopped = true;
-            while (self.subscribers.pop()) |subscriber| subscriber.detach(self);
+            while (self.subscribers.pop()) |subscriber| subscriber.detach(self, .hub_closed);
+            // Only detached overflow subscribers can still have pending wakes.
+            while (self.ready.first) |node| {
+                const sub: *Subscriber = @fieldParentPtr("link", node);
+                sub.cancelPending(self);
+            }
             if (self.current) |subscriber| self.waitForCallback(subscriber);
         }
 
@@ -187,12 +378,14 @@ pub fn EventHub(comptime T: type) type {
             const subscriber = try self.gpa.create(Subscriber);
             errdefer self.gpa.destroy(subscriber);
             subscriber.* = .{
-                .hub = .init(self),
+                .io = self.io,
                 .gpa = self.gpa,
-                .queue = .initBounded(self.io, options.capacity),
+                .hub = .init(self),
+                .backlog = .init(options.capacity),
                 .overflow = options.overflow,
             };
             try self.subscribers.append(self.gpa, subscriber);
+            self.totals.peak_subscribers = @max(self.totals.peak_subscribers, self.subscribers.items.len);
             return subscriber;
         }
 
@@ -202,10 +395,12 @@ pub fn EventHub(comptime T: type) type {
             std.debug.assert(owner == self);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            for (self.subscribers.items, 0..) |item, i| {
+            if (subscriber.detached) {
+                subscriber.cancelPending(self);
+            } else for (self.subscribers.items, 0..) |item, i| {
                 if (item == subscriber) {
                     _ = self.subscribers.swapRemove(i);
-                    subscriber.detach(self);
+                    subscriber.detach(self, .unsubscribed);
                     break;
                 }
             }
@@ -217,30 +412,26 @@ pub fn EventHub(comptime T: type) type {
         pub fn publish(self: *@This(), event: T) void {
             self.mutex.lockUncancelable(self.io);
 
-            // Transfer the original to the final subscriber if it accepts it.
+            if (!self.stopped) {
+                self.totals.published += 1;
+                if (self.subscribers.items.len == 0) self.totals.no_listeners += 1;
+            }
             var transferred = false;
             var i: usize = 0;
             while (i < self.subscribers.items.len) {
                 const sub = self.subscribers.items[i];
-                // Reject before cloning.
-                if (sub.overflow != .drop_oldest and sub.queue.isFull()) {
-                    if (sub.overflow == .disconnect) {
+                switch (sub.deliver(self, event, i + 1 == self.subscribers.items.len)) {
+                    .retained => i += 1,
+                    .transferred => {
+                        transferred = true;
+                        break;
+                    },
+                    .disconnect => {
+                        self.totals.overflow_disconnects += 1;
                         _ = self.subscribers.swapRemove(i);
-                        sub.detach(self);
-                        continue; // Process the subscriber moved into this slot.
-                    }
-                    i += 1;
-                    continue;
+                        sub.detach(self, .overflow);
+                    },
                 }
-
-                i += 1;
-                transferred = i == self.subscribers.items.len;
-                const copy = if (transferred) event else event.clone(self.gpa) catch continue;
-                sub.enqueue(copy) catch {
-                    copy.deinit(self.gpa);
-                    continue;
-                };
-                sub.schedule(self);
             }
             if (self.current == null and self.ready.first != null) self.dispatch();
             self.mutex.unlock(self.io);
@@ -261,15 +452,14 @@ pub fn EventHub(comptime T: type) type {
             defer self.dispatcher = null;
             while (self.ready.popFirst()) |node| {
                 const sub: *Subscriber = @fieldParentPtr("link", node);
-                sub.pending -= 1;
-                if (sub.pending != 0) self.ready.append(node);
+                sub.pending = false;
                 const notify = sub.notify.?;
                 self.current = sub;
                 self.mutex.unlock(self.io);
                 notify.callback(notify.ptr);
                 self.mutex.lockUncancelable(self.io);
                 self.current = null;
-                if (sub.detached) sub.hub.store(null, .release);
+                sub.releaseIfIdle(self);
                 self.completed +%= 1;
                 self.callback_done.broadcast(self.io);
             }
@@ -375,6 +565,8 @@ test "hub teardown leaves caller-owned subscriptions drainable" {
     const event = sub.tryNext().?;
     defer event.deinit(gpa);
     try std.testing.expectEqualStrings("queued", event.data);
+    try std.testing.expectEqual(.hub_closed, (try sub.receive()).closed);
+    try std.testing.expectEqual(1, sub.stats().queue.consumed);
     try std.testing.expect(sub.next() == null);
 }
 
@@ -396,17 +588,19 @@ test "close wakes a blocked reader before the owner destroys the handle" {
 
     // Wait for the reader to register instead of relying on scheduling delays.
     for (0..1000) |_| {
-        if (sub.queue.cond.state.load(.acquire).waiters != 0) break;
+        if (sub.cond.state.load(.acquire).waiters != 0) break;
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.ReaderDidNotBlock;
     sub.close();
 }
 
-test "closing queue storage does not bypass unregistering the subscriber" {
+test "closing a subscriber twice preserves the first close reason" {
     var hub = EventHub(TestEvent).init(std.testing.io, std.testing.allocator);
     defer hub.deinit();
     const sub = try hub.subscribe();
-    sub.queue.close();
+    sub.close();
+    hub.close();
+    try std.testing.expectEqual(.unsubscribed, sub.stats().close_reason.?);
     sub.deinit();
     try std.testing.expectEqual(0, hub.subscribers.items.len);
 }
@@ -482,7 +676,7 @@ test "all callbacks can close their own subscription beyond eight listeners" {
     }
 }
 
-test "nested publication queues callbacks and disabling a pending callback preserves events" {
+test "nested publications coalesce wakes and disabling a pending callback preserves events" {
     const Hub = EventHub(TestEvent);
     const Context = struct {
         hub: *Hub,
@@ -519,7 +713,7 @@ test "nested publication queues callbacks and disabling a pending callback prese
     first.setNotify(.{ .ptr = &ctx, .callback = Context.wake });
     second.setNotify(.{ .ptr = &ctx, .callback = Context.otherWake });
     hub.publish(.{ .data = &.{} });
-    try std.testing.expectEqual(3, ctx.calls);
+    try std.testing.expectEqual(2, ctx.calls);
     try std.testing.expectEqual(0, ctx.other_calls);
     try std.testing.expectEqual(3, second.len());
 }
@@ -628,4 +822,27 @@ test "concurrent publishers stay within the default queue bound" {
     thread.join();
     try std.testing.expectEqual(1024, sub.len());
     try std.testing.expect(!sub.isClosed());
+}
+
+test "overflow schedules a wake even when no delivery wake is pending" {
+    const Hub = EventHub(TestEvent);
+    const Context = struct {
+        sub: *Hub.Subscriber,
+        calls: usize = 0,
+
+        fn wake(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.sub.isClosed()) self.calls += 1;
+        }
+    };
+    var hub = Hub.init(std.testing.io, std.testing.allocator);
+    defer hub.deinit();
+    const sub = try hub.subscribeWithOptions(.{ .capacity = 1, .overflow = .disconnect });
+    defer sub.deinit();
+    var ctx = Context{ .sub = sub };
+    sub.setNotify(.{ .ptr = &ctx, .callback = Context.wake });
+    hub.publish(.{ .data = &.{} });
+    hub.publish(.{ .data = &.{} });
+    try std.testing.expectEqual(1, ctx.calls);
+    try std.testing.expect(sub.hub.load(.acquire) == null);
 }

@@ -319,6 +319,11 @@ pub const TaskManager = struct {
         self.gpa.destroy(self);
     }
 
+    /// Delivery totals for events published to the hub during its lifetime.
+    pub fn eventStats(self: *TaskManager) EventHub.Stats {
+        return self.event_hub.stats();
+    }
+
     /// Subscribe to future events. The caller owns the handle and
     /// must deinit it once all users finish.
     pub fn subscribeEvents(self: *TaskManager) !*EventHub.Subscriber {

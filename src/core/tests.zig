@@ -3108,6 +3108,8 @@ test "subscribe and detach while the manager keeps running" {
     try expect(!replacement.isClosed());
     manager.event_hub.publish(.wake);
     try expect(replacement.isClosed());
+    try expectEqual(1, manager.eventStats().overflow_disconnects);
+    try expectEqual(0, manager.eventStats().active_subscribers);
     try expect(events.tryNext() == null);
     try expect(replacement.tryNext().? == .wake);
     try expect(manager.running.load(.seq_cst));
