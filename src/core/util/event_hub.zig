@@ -5,9 +5,13 @@ const Notify = queue.Notify;
 /// `T` must provide functions:
 /// - `clone(Allocator) Allocator.Error!T`
 /// - `deinit(Allocator) void`
+///
+/// Optionally declare a self-contained `T.Filter` that has
+/// a function `matches(*const Filter, *const T) bool`.
 pub fn EventHub(comptime T: type) type {
     return struct {
         const Hub = @This();
+        const Filter = if (@hasDecl(T, "Filter")) T.Filter else struct {};
 
         io: std.Io,
         gpa: std.mem.Allocator,
@@ -34,6 +38,8 @@ pub fn EventHub(comptime T: type) type {
             published: u64 = 0,
             /// Successful enqueues across subscriptions, including replacements.
             delivered: u64 = 0,
+            /// Intentional skips, counted once per rejecting subscription.
+            filtered: u64 = 0,
             dropped_oldest: u64 = 0,
             dropped_newest: u64 = 0,
             /// Events published with no active subscribers.
@@ -83,6 +89,9 @@ pub fn EventHub(comptime T: type) type {
             /// What happens when adding an event would
             /// overflow the capacity.
             overflow: OverflowPolicy = .drop_oldest,
+            /// Copied at subscription time. Rejected events never enter the
+            /// queue, notify readers or count as loss.
+            filter: Filter = .{},
         };
 
         /// The caller owns the handle. The hub borrows it until close.
@@ -96,6 +105,8 @@ pub fn EventHub(comptime T: type) type {
             backlog: queue.BoundedQueue(T),
             delivery: DeliveryState = .{},
             overflow: OverflowPolicy,
+            /// Immutable after registration.
+            filter: Filter,
 
             /// Callback and borrowed context for future notifications.
             notify: ?Notify = null,
@@ -383,6 +394,7 @@ pub fn EventHub(comptime T: type) type {
                 .hub = .init(self),
                 .backlog = .init(options.capacity),
                 .overflow = options.overflow,
+                .filter = options.filter,
             };
             try self.subscribers.append(self.gpa, subscriber);
             self.totals.peak_subscribers = @max(self.totals.peak_subscribers, self.subscribers.items.len);
@@ -420,6 +432,11 @@ pub fn EventHub(comptime T: type) type {
             var i: usize = 0;
             while (i < self.subscribers.items.len) {
                 const sub = self.subscribers.items[i];
+                if (@hasDecl(T, "Filter") and !sub.filter.matches(&event)) {
+                    self.totals.filtered += 1;
+                    i += 1;
+                    continue;
+                }
                 switch (sub.deliver(self, event, i + 1 == self.subscribers.items.len)) {
                     .retained => i += 1,
                     .transferred => {

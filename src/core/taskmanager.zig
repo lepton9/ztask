@@ -172,6 +172,26 @@ pub const TaskManager = struct {
         },
         wake,
 
+        pub const Kind = std.meta.Tag(Event);
+
+        /// Match any selected kind and, when specified, only the given task.
+        /// An empty kind set accepts nothing.
+        pub const Filter = struct {
+            kinds: std.EnumSet(Kind) = .full,
+            task_id: ?u64 = null,
+
+            pub fn matches(self: *const Filter, event: *const Event) bool {
+                if (!self.kinds.contains(event.*)) return false;
+                const id = self.task_id orelse return true;
+                return switch (event.*) {
+                    .run_finished => |e| e.task_id == id,
+                    .info => |e| e.task_id == id,
+                    .sync_progress => |e| e.task_id == id,
+                    .err, .wake => false,
+                };
+            }
+        };
+
         pub const ErrorScope = enum {
             task_manager,
             watcher,
@@ -330,8 +350,8 @@ pub const TaskManager = struct {
         return self.event_hub.subscribe();
     }
 
-    /// Subscribe to future events. Choose a queue capacity and
-    /// overflow policy for this subscriber only.
+    /// Subscribe to future events with an independent queue and a fixed
+    /// Event.Filter. The caller owns the handle.
     pub fn subscribeEventsWithOptions(
         self: *TaskManager,
         options: EventHub.SubscribeOptions,
