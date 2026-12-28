@@ -342,6 +342,14 @@ pub fn MutexQueue(comptime T: type) type {
             self.cond.broadcast(self.io);
         }
 
+        /// Returns if the queue is closed and does not accept
+        /// new items. A closed queue can still contain items to drain.
+        pub fn isClosed(self: *@This()) bool {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.closed;
+        }
+
         /// Check if the queue is empty.
         pub fn empty(self: *@This()) bool {
             self.mutex.lockUncancelable(self.io);

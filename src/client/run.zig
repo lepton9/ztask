@@ -367,9 +367,8 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     // Publish a wake event to the hub.
     const wakeHub = struct {
         fn f(ptr: *anyopaque) void {
-            const sub: *TaskManager.EventHub.Subscriber =
-                @ptrCast(@alignCast(ptr));
-            sub.hub.publish(.wake);
+            const hub: *TaskManager.EventHub = @ptrCast(@alignCast(ptr));
+            hub.publish(.wake);
         }
     }.f;
 
@@ -389,7 +388,7 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     };
     if (input_loop == null) {
         // Wake the blocked event queue when an interrupt signal is received
-        tui_input.Sig.setNotify(.{ .ptr = events, .callback = wakeHub });
+        tui_input.Sig.setNotify(.{ .ptr = task_manager.event_hub, .callback = wakeHub });
     }
     defer if (input_loop) |il| il.deinit(gpa);
     defer tui_input.Sig.setNotify(null);

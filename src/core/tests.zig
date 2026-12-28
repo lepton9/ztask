@@ -3083,3 +3083,26 @@ test "examples" {
         _ = try task_manager.loadOrCreateWithPath(task_path, .{});
     }
 }
+
+test "subscribe and detach while the manager keeps running" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const manager = try TaskManager.initWithOptions(env.io, env.gpa, 1, .{
+        .data_dir = env.data_dir,
+    });
+    defer manager.deinit();
+    try manager.startWithOptions(.{ .remote = false });
+
+    const events = try manager.subscribeEvents();
+    defer events.deinit();
+    manager.unsubscribeEvents(events);
+    try expect(events.isClosed());
+    try expect(events.next() == null);
+
+    const replacement = try manager.subscribeEvents();
+    defer replacement.deinit();
+    manager.event_hub.publish(.wake);
+    try expect(events.tryNext() == null);
+    try expect(replacement.tryNext().? == .wake);
+    try expect(manager.running.load(.seq_cst));
+}

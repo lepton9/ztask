@@ -319,10 +319,13 @@ pub const TaskManager = struct {
         self.gpa.destroy(self);
     }
 
+    /// Subscribe to future events. The caller owns the handle and
+    /// must call deinit once all users finish.
     pub fn subscribeEvents(self: *TaskManager) !*EventHub.Subscriber {
         return self.event_hub.subscribe();
     }
 
+    /// Close delivery and wake readers.
     pub fn unsubscribeEvents(self: *TaskManager, subscriber: *EventHub.Subscriber) void {
         self.event_hub.unsubscribe(subscriber);
     }
