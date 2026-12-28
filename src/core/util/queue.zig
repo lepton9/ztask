@@ -326,10 +326,17 @@ pub fn MutexQueue(comptime T: type) type {
         /// Pop the first item from the queue. Block the caller thread
         /// until an item gets pushed or the queue closes.
         pub fn popBlocking(self: *@This()) ?T {
+            return self.popTimeout(.none) catch return null;
+        }
+
+        /// Wait for an item until the deadline. Returns null only when closed
+        /// and drained.
+        pub fn popTimeout(self: *@This(), timeout: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!?T {
+            const deadline = timeout.toDeadline(self.io);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             while (self.queue.empty() and !self.closed) {
-                self.cond.wait(self.io, &self.mutex) catch return null;
+                try self.cond.waitTimeout(self.io, &self.mutex, deadline);
             }
             return self.queue.pop();
         }

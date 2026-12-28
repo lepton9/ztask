@@ -78,6 +78,15 @@ pub fn EventHub(comptime T: type) type {
                 return self.queue.popBlocking();
             }
 
+            /// Take ownership of the next event or return error.Timeout or
+            /// error.Canceled. Only a closed, drained stream returns null.
+            pub fn nextTimeout(
+                self: *Subscriber,
+                timeout: std.Io.Timeout,
+            ) std.Io.Condition.WaitTimeoutError!?T {
+                return self.queue.popTimeout(timeout);
+            }
+
             pub fn len(self: *Subscriber) usize {
                 return self.queue.len();
             }

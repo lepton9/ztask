@@ -259,6 +259,11 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     if (options.tasks.len == 0) return error.NoTaskFileGiven;
     const single = options.tasks.len == 1;
 
+    // Keep repeated interrupts harmless until the terminal and manager
+    // have both finished cleanup.
+    const signals = try tui_input.Sig.init();
+    defer signals.deinit();
+
     // The manager borrows the endpoint. Raw mode begins only at job_start.
     var console: LocalConsole = .{};
     var remote_attach = false;
@@ -345,14 +350,6 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         }
     }.f;
 
-    // Publish a wake event to the hub.
-    const wakeHub = struct {
-        fn f(ptr: *anyopaque) void {
-            const hub: *TaskManager.EventHub = @ptrCast(@alignCast(ptr));
-            hub.publish(.wake);
-        }
-    }.f;
-
     var wake_state: WakeState = .{ .input = undefined };
 
     // Initialize event loop to handle input
@@ -363,20 +360,12 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
         wake_state.input = input_loop;
         // Set a notification to drain the events
         events.setNotify(.{ .ptr = &wake_state, .callback = wakeLoop });
-        // Wake the blocked loop when an interrupt signal is received
-        tui_input.Sig.setNotify(.{ .ptr = &wake_state, .callback = wakeLoop });
         break :blk input_loop;
     };
-    if (input_loop == null) {
-        // Wake the blocked event queue when an interrupt signal is received
-        tui_input.Sig.setNotify(.{ .ptr = task_manager.event_hub, .callback = wakeHub });
-    }
     defer if (input_loop) |il| il.deinit(gpa);
-    defer tui_input.Sig.setNotify(null);
     defer events.setNotify(null);
 
-    // Handle interrupt signals
-    tui_input.Sig.init();
+    if (tui_input.Sig.interrupted()) return;
 
     // Start task runs
     try task_manager.startWithOptions(.{
@@ -409,12 +398,18 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout.interface;
 
-    while (true) {
-        if (tui_input.Sig.seen.load(.seq_cst)) break;
+    const interrupt_interval: std.Io.Timeout = .{
+        .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake },
+    };
+
+    while (!tui_input.Sig.interrupted()) {
         if (!starts.has_triggers and tasksInactive(task_manager, started)) break;
 
         if (input_loop) |l| {
-            const event = l.nextEvent() catch break;
+            const event = l.nextEventTimeout(interrupt_interval) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => break,
+            };
             switch (event) {
                 .key_press => |key| if (key.matches('c', .{ .ctrl = true })) break,
                 .wake => {},
@@ -422,8 +417,10 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
             if (!wake_state.consume()) continue;
             try drainRunEvents(gpa, events, out, started, options.verbose);
         } else {
-            // Block until the next event arrives, then drain the rest
-            const event = events.next() orelse break;
+            const event = events.nextTimeout(interrupt_interval) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => break,
+            } orelse break;
             const verbose = options.verbose and !task_manager.terminalActive();
             try handleRunEvent(gpa, event, out, started, verbose);
             try drainRunEvents(gpa, events, out, started, verbose);

@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vaxis = @import("vaxis");
-const Notify = @import("ztask").Notify;
 
 /// Restore normal output behavior.
 fn setupInputTty(tty: *vaxis.Tty) !void {
@@ -64,6 +63,20 @@ pub fn InputLoop(T: type) type {
             return self.loop.nextEvent();
         }
 
+        /// Wait for input until the deadline.
+        pub fn nextEventTimeout(self: *@This(), timeout: std.Io.Timeout) !T {
+            // TODO: Vaxis has no timed pop
+            const q = &self.loop.queue;
+            const deadline = timeout.toDeadline(q.io);
+            try q.lock();
+            defer q.unlock();
+            while (true) {
+                if (q.drain()) |event| return event;
+                if (q.closed) |err| return err;
+                try q.not_empty.waitTimeout(q.io, &q.mutex, deadline);
+            }
+        }
+
         pub fn tryPostEvent(self: *@This(), event: T) !bool {
             return self.loop.tryPostEvent(event);
         }
@@ -74,49 +87,64 @@ pub fn InputLoop(T: type) type {
     };
 }
 
-/// Signal handler.
+/// Process-wide interrupt handlers scoped to one CLI run.
 pub const Sig = struct {
-    pub var seen: std.atomic.Value(bool) = .init(false);
-    /// Optional callback invoked from the signal handler.
-    var notify: ?Notify = null;
+    const Action = if (builtin.os.tag == .windows or builtin.os.tag == .wasi) void else std.posix.Sigaction;
+    previous_int: Action = undefined,
+    previous_term: Action = undefined,
+
+    var installed: std.atomic.Value(bool) = .init(false);
+    var seen: std.atomic.Value(bool) = .init(false);
+
+    pub fn interrupted() bool {
+        return seen.load(.acquire);
+    }
 
     fn handler(_: std.posix.SIG) callconv(.c) void {
-        seen.store(true, .seq_cst);
-        if (notify) |n| n.callback(n.ptr);
+        seen.store(true, .release);
     }
 
     fn consoleHandler(_: std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL {
-        seen.store(true, .seq_cst);
-        if (notify) |n| n.callback(n.ptr);
-        return std.os.windows.BOOL.TRUE;
+        seen.store(true, .release);
+        return .TRUE;
     }
 
-    /// Set a callback that is invoked from the signal handler.
-    pub fn setNotify(n: ?Notify) void {
-        notify = n;
-    }
+    const Windows = struct {
+        extern "kernel32" fn SetConsoleCtrlHandler(
+            handler_fn: *const fn (std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL,
+            add: std.os.windows.BOOL,
+        ) callconv(.winapi) std.os.windows.BOOL;
+    };
 
-    pub fn init() void {
-        if (builtin.os.tag == .wasi) return;
+    pub fn init() !Sig {
+        if (installed.swap(true, .acq_rel)) return error.SignalHandlerInUse;
+        errdefer installed.store(false, .release);
+        seen.store(false, .release);
+        if (builtin.os.tag == .wasi) return .{};
         if (builtin.os.tag == .windows) {
-            const console_ctrl_handler = struct {
-                pub extern "kernel32" fn SetConsoleCtrlHandler(
-                    HandlerRoutine: ?*const fn (std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL,
-                    Add: std.os.windows.BOOL,
-                ) std.os.windows.BOOL;
-            };
-            _ = console_ctrl_handler.SetConsoleCtrlHandler(
-                &consoleHandler,
-                std.os.windows.BOOL.TRUE,
-            );
-            return;
+            if (Windows.SetConsoleCtrlHandler(consoleHandler, .TRUE) == .FALSE)
+                return error.SignalHandlerInstallFailed;
+            return .{};
         }
+        var sig: Sig = .{};
         const action = std.posix.Sigaction{
-            .handler = .{ .handler = Sig.handler },
+            .handler = .{ .handler = handler },
             .mask = std.posix.sigemptyset(),
             .flags = 0,
         };
-        std.posix.sigaction(std.posix.SIG.INT, &action, null);
-        std.posix.sigaction(std.posix.SIG.TERM, &action, null);
+        std.posix.sigaction(.INT, &action, &sig.previous_int);
+        std.posix.sigaction(.TERM, &action, &sig.previous_term);
+        return sig;
+    }
+
+    pub fn deinit(self: *const Sig) void {
+        defer installed.store(false, .release);
+        if (builtin.os.tag == .wasi) return;
+        if (builtin.os.tag == .windows) {
+            _ = Windows.SetConsoleCtrlHandler(consoleHandler, .FALSE);
+            return;
+        }
+        std.posix.sigaction(.TERM, &self.previous_term, null);
+        std.posix.sigaction(.INT, &self.previous_int, null);
     }
 };
