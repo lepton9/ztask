@@ -1,17 +1,17 @@
 const std = @import("std");
+const core = @import("root.zig");
 const zcli = @import("zcli");
 const run = @import("run.zig");
-const data = @import("data.zig");
+const data = core.data;
 const options = @import("build_options");
 const builtin = @import("builtin");
 
 const AppLogger = @import("AppLogger.zig");
-const GenericDiagnostics = @import("diagnostics.zig").GenericDiagnostics;
-const ParseError = @import("parse.zig").ParseError;
+const GenericDiagnostics = core.diagnostics.GenericDiagnostics;
+const ParseError = core.parse.ParseError;
 
-const rm = @import("remote/remote_manager.zig");
-const DEFAULT_ADDR = rm.DEFAULT_ADDR;
-const DEFAULT_PORT = rm.DEFAULT_PORT;
+const DEFAULT_ADDR = core.DEFAULT_ADDR;
+const DEFAULT_PORT = core.DEFAULT_PORT;
 
 const inErrorSet = run.inErrorSet;
 

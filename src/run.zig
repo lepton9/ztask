@@ -1,25 +1,24 @@
 const std = @import("std");
-const data = @import("data.zig");
-const manager = @import("taskmanager.zig");
-const remote_agent = @import("remote/remote_agent.zig");
+const core = @import("root.zig");
+const data = core.data;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const builtin = @import("builtin");
-const parse = @import("parse.zig");
-const task_types = @import("types/task.zig");
+const parse = core.parse;
+const task_types = core.task;
 
-const submission = @import("submission.zig");
-const temp_triggers = @import("temp_triggers.zig");
+const submission = core.submission;
+const temp_triggers = core.temp_triggers;
 
 const ParseDiag = parse.ParseDiag;
 const ParseError = parse.ParseError;
 const Model = @import("tui/model.zig").Model;
 const tui_input = @import("tui/input.zig");
 const InputLoop = tui_input.InputLoop;
-const RemoteAgent = remote_agent.RemoteAgent;
-const TaskManager = manager.TaskManager;
+const RemoteAgent = core.RemoteAgent;
+const TaskManager = core.TaskManager;
 const LocalConsole = @import("terminal/LocalConsole.zig");
-const GenericDiagnostics = @import("diagnostics.zig").GenericDiagnostics;
+const GenericDiagnostics = core.diagnostics.GenericDiagnostics;
 const human = @import("types/human.zig");
 const editor = @import("editor.zig");
 
@@ -27,8 +26,6 @@ const EditResult = editor.EditResult;
 const editTaskFile = editor.editTaskFile;
 const stdinIsTty = editor.stdinIsTty;
 
-pub const DEFAULT_PORT = @import("remote/remote_manager.zig").DEFAULT_PORT;
-pub const DEFAULT_ADDR = @import("remote/remote_manager.zig").DEFAULT_ADDR;
 pub const BASE_RUNNERS_N = 10;
 pub const MAX_RUNNERS_N = 255;
 const DEFAULT_TERM = "xterm-256color";
@@ -42,8 +39,8 @@ pub const RunCtx = struct {
 };
 
 pub const ConnectOptions = struct {
-    addr: []const u8 = DEFAULT_ADDR,
-    port: u16 = DEFAULT_PORT,
+    addr: []const u8 = core.DEFAULT_ADDR,
+    port: u16 = core.DEFAULT_PORT,
 };
 
 pub const TuiOptions = struct {
@@ -239,7 +236,7 @@ pub const RunOptions = struct {
     /// Triggers injected from the command line.
     triggers: []const TempTrigger = &.{},
     no_remote: bool = false,
-    attach_job: ?manager.AttachJob = null,
+    attach_job: ?core.AttachJob = null,
     retrigger: bool = false,
     verbose: bool = false,
     runners_n: u8 = BASE_RUNNERS_N,
@@ -1386,12 +1383,7 @@ test "sync_dedup_same_task_file_path" {
     const task_path = try std.fs.path.join(gpa, &.{ tasks_dir, "python.yml" });
     defer gpa.free(task_path);
     const task_id = "task-a-id";
-    try data.writeFile(
-        io,
-        task_path,
-        "name: taskA\nid: " ++ task_id ++ "\n",
-        .{ .make_path = true, .truncate = true },
-    );
+    try env.writeFile(task_path, "name: taskA\nid: " ++ task_id ++ "\n");
     const real_task_path = try cwd.realPathFileAlloc(io, task_path, gpa);
     defer gpa.free(real_task_path);
     _ = try store.addTask(gpa, task_path, .{});
@@ -1404,15 +1396,10 @@ test "sync_dedup_same_task_file_path" {
     try cwd.createDirPath(io, dup_task_dir);
     const dup_meta_path = try store.taskMetaPath(gpa, dup_id);
     defer gpa.free(dup_meta_path);
-    const dup_meta_json = try data.toJson(gpa, data.TaskMetadata{
+    try env.writeJson(dup_meta_path, data.TaskMetadata{
         .id = dup_id,
         .file_path = real_task_path,
         .name = "taskB",
-    });
-    defer gpa.free(dup_meta_json);
-    try data.writeFile(io, dup_meta_path, dup_meta_json, .{
-        .truncate = true,
-        .make_path = true,
     });
 
     // Add run 1 for the real task.
@@ -1422,7 +1409,9 @@ test "sync_dedup_same_task_file_path" {
     );
     defer gpa.free(run1_dir);
     try cwd.createDirPath(io, run1_dir);
-    const run1_meta = try data.toJson(gpa, data.TaskRunMetadata{
+    const run1_meta_path = try std.fs.path.join(gpa, &.{ run1_dir, "meta.json" });
+    defer gpa.free(run1_meta_path);
+    try env.writeJson(run1_meta_path, data.TaskRunMetadata{
         .task_id = task_id,
         .run_id = 1,
         .start_time = 0,
@@ -1430,13 +1419,6 @@ test "sync_dedup_same_task_file_path" {
         .status = .success,
         .jobs_total = 0,
         .jobs_completed = 0,
-    });
-    defer gpa.free(run1_meta);
-    const run1_meta_path = try std.fs.path.join(gpa, &.{ run1_dir, "meta.json" });
-    defer gpa.free(run1_meta_path);
-    try data.writeFile(io, run1_meta_path, run1_meta, .{
-        .truncate = true,
-        .make_path = true,
     });
 
     // Add run 1 for duplicate id (will need to be moved to avoid collision).
@@ -1446,7 +1428,12 @@ test "sync_dedup_same_task_file_path" {
     );
     defer gpa.free(dup_run1_dir);
     try cwd.createDirPath(io, dup_run1_dir);
-    const dup_run1_meta = try data.toJson(gpa, data.TaskRunMetadata{
+    const dup_run1_meta_path = try std.fs.path.join(gpa, &.{
+        dup_run1_dir,
+        "meta.json",
+    });
+    defer gpa.free(dup_run1_meta_path);
+    try env.writeJson(dup_run1_meta_path, data.TaskRunMetadata{
         .task_id = dup_id,
         .run_id = 1,
         .start_time = 2,
@@ -1454,16 +1441,6 @@ test "sync_dedup_same_task_file_path" {
         .status = .failed,
         .jobs_total = 0,
         .jobs_completed = 0,
-    });
-    defer gpa.free(dup_run1_meta);
-    const dup_run1_meta_path = try std.fs.path.join(gpa, &.{
-        dup_run1_dir,
-        "meta.json",
-    });
-    defer gpa.free(dup_run1_meta_path);
-    try data.writeFile(io, dup_run1_meta_path, dup_run1_meta, .{
-        .truncate = true,
-        .make_path = true,
     });
 
     // Set wrong run counter for the real task
@@ -1474,10 +1451,7 @@ test "sync_dedup_same_task_file_path" {
     defer gpa.free(counter_path);
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &buf, 1, .little);
-    try data.writeFile(io, counter_path, buf[0..], .{
-        .truncate = true,
-        .make_path = true,
-    });
+    try env.writeFile(counter_path, buf[0..]);
 
     // Run sync
     try syncTasks(.{

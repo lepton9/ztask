@@ -74,11 +74,22 @@ pub const TestEnv = struct {
     ) ![]u8 {
         const path = try std.fs.path.join(self.gpa, &.{ self.path, file_name });
         errdefer self.gpa.free(path);
+        try self.writeFile(path, content);
+        return path;
+    }
+
+    /// Create or replace a fixture, including its parent directories.
+    pub fn writeFile(self: *const TestEnv, path: []const u8, content: []const u8) !void {
         try data.writeFile(self.io, path, content, .{
             .make_path = true,
             .truncate = true,
         });
-        return path;
+    }
+
+    pub fn writeJson(self: *const TestEnv, path: []const u8, value: anytype) !void {
+        const json = try data.toJson(self.gpa, value);
+        defer self.gpa.free(json);
+        try self.writeFile(path, json);
     }
 
     /// Path of the persistent workspace root of a task's job.

@@ -1,11 +1,10 @@
 const std = @import("std");
+const core = @import("root.zig");
 const builtin = @import("builtin");
-const data = @import("data.zig");
-const parse = @import("parse.zig");
-const task_types = @import("types/task.zig");
+const data = core.data;
 
-const Id = task_types.Id;
-const ParseDiag = parse.ParseDiag;
+const Id = core.task.Id;
+const ParseDiag = core.parse.ParseDiag;
 
 pub const EditResult = union(enum) {
     success: struct {

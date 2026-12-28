@@ -1,17 +1,17 @@
 const std = @import("std");
-const tm = @import("../taskmanager.zig");
-const data = @import("../data.zig");
-const date = @import("../types/date.zig");
-const task_types = @import("../types/task.zig");
+const core = @import("../root.zig");
+const data = core.data;
+const date = core.date;
+const task_types = core.task;
 const human = @import("../types/human.zig");
-const snap = @import("../snapshot.zig");
+const snap = core.snapshot;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const Widget = vxfw.Widget;
 const AllocError = std.mem.Allocator.Error;
 const UiSnapshot = @import("snapshot.zig").UiSnapshot;
-const GenericDiagnostics = @import("../diagnostics.zig").GenericDiagnostics;
+const GenericDiagnostics = core.diagnostics.GenericDiagnostics;
 
 const log = std.log.scoped(.tui);
 
@@ -56,8 +56,8 @@ pub const Model = struct {
 
     task_split: *TaskSplit,
 
-    taskmanager: *tm.TaskManager,
-    events: *tm.TaskManager.EventHub.Subscriber,
+    taskmanager: *core.TaskManager,
+    events: *core.TaskManager.EventHub.Subscriber,
     snapshot: UiSnapshot = undefined,
 
     /// Active TUI section
@@ -110,7 +110,7 @@ pub const Model = struct {
         action: ConfirmAction,
     };
 
-    pub fn init(gpa: std.mem.Allocator, manager: *tm.TaskManager) !*Model {
+    pub fn init(gpa: std.mem.Allocator, manager: *core.TaskManager) !*Model {
         const events = try manager.subscribeEvents();
         errdefer events.deinit();
         const model = try gpa.create(Model);

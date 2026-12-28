@@ -15,3 +15,32 @@ pub const diagnostics = @import("diagnostics.zig");
 
 pub const Terminal = @import("terminal/Terminal.zig");
 pub const TerminalSize = @import("terminal/types.zig").Size;
+
+pub const RemoteAgent = @import("remote/remote_agent.zig").RemoteAgent;
+const remote = @import("remote/remote_manager.zig");
+pub const DEFAULT_ADDR = remote.DEFAULT_ADDR;
+pub const DEFAULT_PORT = remote.DEFAULT_PORT;
+
+pub const Notify = @import("types/queue.zig").Notify;
+pub const date = @import("types/date.zig");
+
+/// Storage and task file operations used by standalone clients.
+pub const data = struct {
+    const storage = @import("data.zig");
+
+    pub const DataStore = storage.DataStore;
+    pub const TaskMetadata = storage.TaskMetadata;
+    pub const TaskRunMetadata = storage.TaskRunMetadata;
+
+    pub const PROJECT_MARKER_DIR = storage.PROJECT_MARKER_DIR;
+    pub const DataDirMode = storage.DataDirMode;
+    pub const RootDirOptions = storage.RootDirOptions;
+    pub const resolveRootDir = storage.resolveRootDir;
+    pub const openDir = storage.openDir;
+
+    pub const loadTaskFile = storage.loadTaskFile;
+    pub const allocResumeEditPath = storage.allocResumeEditPath;
+    pub const allocUniqueTempPath = storage.allocUniqueTempPath;
+    pub const fileExists = storage.fileExists;
+    pub const fileHash = storage.fileHash;
+};
