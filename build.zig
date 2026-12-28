@@ -127,11 +127,18 @@ fn setupTests(
     b: *std.Build,
     client: *std.Build.Module,
     modules: Modules,
-) [3]*std.Build.Step.Compile {
+) [4]*std.Build.Step.Compile {
+    const integration = b.createModule(.{
+        .root_source_file = b.path("tests/root.zig"),
+        .target = modules.core.resolved_target,
+        .optimize = modules.core.optimize,
+        .imports = &.{.{ .name = "ztask", .module = modules.core }},
+    });
     return .{
         b.addTest(.{ .name = "core-tests", .root_module = modules.core }),
         b.addTest(.{ .name = "client-tests", .root_module = client }),
         b.addTest(.{ .name = "terminal-tests", .root_module = modules.terminal }),
+        b.addTest(.{ .name = "integration-tests", .root_module = integration }),
     };
 }
 
