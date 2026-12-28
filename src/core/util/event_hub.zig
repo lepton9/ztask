@@ -29,12 +29,30 @@ pub fn EventHub(comptime T: type) type {
         /// Wakes all threads waiting for a change in completed.
         callback_done: std.Io.Condition = .init,
 
+        pub const OverflowPolicy = enum {
+            /// Evict the oldest queued event to keep the incoming event.
+            drop_oldest,
+            /// Keep the backlog and discard the incoming event.
+            drop_newest,
+            /// Close the subscription and leave the backlog available to drain.
+            disconnect,
+        };
+
+        pub const SubscribeOptions = struct {
+            /// Maximum queued events. Nodes are allocated on demand and reused.
+            capacity: usize = 1024,
+            /// What happens when adding an event would
+            /// overflow the capacity.
+            overflow: OverflowPolicy = .drop_oldest,
+        };
+
         /// The caller owns the handle. The hub borrows it until close.
         pub const Subscriber = struct {
             gpa: std.mem.Allocator,
             hub: std.atomic.Value(?*Hub),
             /// Internal storage for the events.
             queue: MutexQueue(T),
+            overflow: OverflowPolicy,
 
             /// Callback and borrowed context for future notifications.
             notify: ?Notify = null,
@@ -117,6 +135,16 @@ pub fn EventHub(comptime T: type) type {
                 if (hub.current != self) self.hub.store(null, .release);
             }
 
+            fn enqueue(self: *Subscriber, event: T) MutexQueue(T).AppendError!void {
+                switch (self.overflow) {
+                    .drop_oldest => {
+                        if (try self.queue.appendOrReplaceOldestNoNotify(self.gpa, event)) |old|
+                            old.deinit(self.gpa);
+                    },
+                    .drop_newest, .disconnect => try self.queue.appendNoNotify(self.gpa, event),
+                }
+            }
+
             fn schedule(self: *Subscriber, hub: *Hub) void {
                 if (self.notify == null) return;
                 if (self.pending == 0) hub.ready.append(&self.link);
@@ -147,12 +175,23 @@ pub fn EventHub(comptime T: type) type {
 
         /// Subscribe to future events. The caller must deinit the handle.
         pub fn subscribe(self: *@This()) !*Subscriber {
+            return self.subscribeWithOptions(.{});
+        }
+
+        /// Capacity must be positive. Overflow affects only this subscription.
+        pub fn subscribeWithOptions(self: *Hub, options: SubscribeOptions) !*Subscriber {
+            if (options.capacity == 0) return error.InvalidCapacity;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.stopped) return error.HubStopped;
             const subscriber = try self.gpa.create(Subscriber);
             errdefer self.gpa.destroy(subscriber);
-            subscriber.* = .{ .hub = .init(self), .gpa = self.gpa, .queue = .init(self.io) };
+            subscriber.* = .{
+                .hub = .init(self),
+                .gpa = self.gpa,
+                .queue = .initBounded(self.io, options.capacity),
+                .overflow = options.overflow,
+            };
             try self.subscribers.append(self.gpa, subscriber);
             return subscriber;
         }
@@ -178,34 +217,34 @@ pub fn EventHub(comptime T: type) type {
         pub fn publish(self: *@This(), event: T) void {
             self.mutex.lockUncancelable(self.io);
 
-            if (self.subscribers.items.len == 0) {
-                self.mutex.unlock(self.io);
-                event.deinit(self.gpa);
-                return;
-            }
-
-            if (self.subscribers.items.len == 1) {
-                // The only subscriber takes the ownership of the event.
-                const subscriber = self.subscribers.items[0];
-                subscriber.queue.appendNoNotify(self.gpa, event) catch {
-                    self.mutex.unlock(self.io);
-                    event.deinit(self.gpa);
-                    return;
-                };
-                subscriber.schedule(self);
-            } else {
-                for (self.subscribers.items) |subscriber| {
-                    const copy = event.clone(self.gpa) catch continue;
-                    subscriber.queue.appendNoNotify(self.gpa, copy) catch {
-                        copy.deinit(self.gpa);
-                        continue;
-                    };
-                    subscriber.schedule(self);
+            // Transfer the original to the final subscriber if it accepts it.
+            var transferred = false;
+            var i: usize = 0;
+            while (i < self.subscribers.items.len) {
+                const sub = self.subscribers.items[i];
+                // Reject before cloning.
+                if (sub.overflow != .drop_oldest and sub.queue.isFull()) {
+                    if (sub.overflow == .disconnect) {
+                        _ = self.subscribers.swapRemove(i);
+                        sub.detach(self);
+                        continue; // Process the subscriber moved into this slot.
+                    }
+                    i += 1;
+                    continue;
                 }
-                event.deinit(self.gpa);
+
+                i += 1;
+                transferred = i == self.subscribers.items.len;
+                const copy = if (transferred) event else event.clone(self.gpa) catch continue;
+                sub.enqueue(copy) catch {
+                    copy.deinit(self.gpa);
+                    continue;
+                };
+                sub.schedule(self);
             }
             if (self.current == null and self.ready.first != null) self.dispatch();
             self.mutex.unlock(self.io);
+            if (!transferred) event.deinit(self.gpa);
         }
 
         /// Called with the hub mutex held.
@@ -571,4 +610,22 @@ test "callback can replace itself and its replacement can shut down the hub" {
     try std.testing.expectEqual(3, sub.len());
     try std.testing.expect(sub.isClosed());
     try std.testing.expectError(error.HubStopped, hub.subscribe());
+}
+
+test "concurrent publishers stay within the default queue bound" {
+    const Hub = EventHub(TestEvent);
+    const Publisher = struct {
+        fn publish(hub: *Hub) void {
+            for (0..768) |_| hub.publish(.{ .data = &.{} });
+        }
+    };
+    var hub = Hub.init(std.testing.io, std.testing.allocator);
+    defer hub.deinit();
+    const sub = try hub.subscribe();
+    defer sub.deinit();
+    const thread = try std.Thread.spawn(.{}, Publisher.publish, .{&hub});
+    Publisher.publish(&hub);
+    thread.join();
+    try std.testing.expectEqual(1024, sub.len());
+    try std.testing.expect(!sub.isClosed());
 }

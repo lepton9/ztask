@@ -3099,9 +3099,15 @@ test "subscribe and detach while the manager keeps running" {
     try expect(events.isClosed());
     try expect(events.next() == null);
 
-    const replacement = try manager.subscribeEvents();
+    const replacement = try manager.subscribeEventsWithOptions(.{
+        .capacity = 1,
+        .overflow = .disconnect,
+    });
     defer replacement.deinit();
     manager.event_hub.publish(.wake);
+    try expect(!replacement.isClosed());
+    manager.event_hub.publish(.wake);
+    try expect(replacement.isClosed());
     try expect(events.tryNext() == null);
     try expect(replacement.tryNext().? == .wake);
     try expect(manager.running.load(.seq_cst));

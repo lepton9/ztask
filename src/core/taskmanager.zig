@@ -320,9 +320,18 @@ pub const TaskManager = struct {
     }
 
     /// Subscribe to future events. The caller owns the handle and
-    /// must call deinit once all users finish.
+    /// must deinit it once all users finish.
     pub fn subscribeEvents(self: *TaskManager) !*EventHub.Subscriber {
         return self.event_hub.subscribe();
+    }
+
+    /// Subscribe to future events. Choose a queue capacity and
+    /// overflow policy for this subscriber only.
+    pub fn subscribeEventsWithOptions(
+        self: *TaskManager,
+        options: EventHub.SubscribeOptions,
+    ) !*EventHub.Subscriber {
+        return self.event_hub.subscribeWithOptions(options);
     }
 
     /// Close delivery and wake readers.
@@ -871,6 +880,7 @@ pub const TaskManager = struct {
         event: localrunner.LogEvent,
     ) error{OutOfMemory}!void {
         sched.log_queue.append(self.gpa, event) catch |err| switch (err) {
+            error.Full => unreachable, // This queue is unbounded.
             error.OutOfMemory => return error.OutOfMemory,
             error.Closed => {},
         };

@@ -414,7 +414,10 @@ pub fn pushRequest(
     if (self.requests_total >= MAX_REQUESTS) return error.TooManyRequests;
     const copy = try self.gpa.dupe(u8, path);
     errdefer self.gpa.free(copy);
-    try inbox.append(self.gpa, copy);
+    inbox.append(self.gpa, copy) catch |err| switch (err) {
+        error.Full => return error.TooManyRequests,
+        else => |other| return other,
+    };
     self.requests_total += 1;
 }
 

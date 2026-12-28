@@ -1274,6 +1274,7 @@ fn pushFrame(
     _ = fd;
     const self: *RemoteAgent = @ptrCast(@alignCast(opq));
     self.incoming_frames.append(self.gpa, frame) catch |err| switch (err) {
+        error.Full => unreachable, // This queue is unbounded.
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed => return, // the queue is never closed; workers stop first
     };

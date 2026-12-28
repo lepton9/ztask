@@ -1995,7 +1995,7 @@ pub const RemoteManager = struct {
         self.commands.append(self.gpa, .{
             .cancel = .{ .job_id = job_id },
         }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
+            error.OutOfMemory, error.Full => return err,
             error.Closed => {},
         };
     }

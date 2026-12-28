@@ -1047,7 +1047,8 @@ pub const Scheduler = struct {
                 .downloaded => |*workspace| workspace.deinit(),
             }
             if (done.publication == null) self.gpa.free(request.store);
-            self.collection_done.appendAssumeCapacity(done);
+            // The queue is unlimited and stays open until collection workers finish.
+            self.collection_done.appendAssumeCapacity(done) catch unreachable;
         }
 
         switch (source) {
