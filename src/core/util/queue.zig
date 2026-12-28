@@ -249,15 +249,98 @@ test "clear" {
     try std.testing.expect(q.empty());
 }
 
+pub const QueueStats = struct {
+    depth: usize,
+    peak_depth: usize,
+    enqueued: u64,
+    /// Successful consumer pops, excluding evictions and clear.
+    consumed: u64,
+};
+
+const OnFull = enum { reject, replace_oldest };
+
+/// Unsynchronized FIFO with an optional item limit independent of node allocation.
+pub fn BoundedQueue(comptime T: type) type {
+    return struct {
+        items: Queue(T) = .{},
+        limit: std.Io.Limit = .unlimited,
+        peak_depth: usize = 0,
+        enqueued: u64 = 0,
+        consumed: u64 = 0,
+
+        pub fn init(limit: usize) @This() {
+            return .{ .limit = .limited(limit) };
+        }
+
+        pub fn deinit(self: *@This(), gpa: Allocator) void {
+            self.items.deinit(gpa);
+        }
+
+        pub fn stats(self: *const @This()) QueueStats {
+            return .{
+                .depth = self.len(),
+                .peak_depth = self.peak_depth,
+                .enqueued = self.enqueued,
+                .consumed = self.consumed,
+            };
+        }
+
+        pub fn len(self: *const @This()) usize {
+            return self.items.len();
+        }
+
+        pub fn empty(self: *const @This()) bool {
+            return self.items.empty();
+        }
+
+        pub fn isFull(self: *const @This()) bool {
+            return self.len() >= (self.limit.toInt() orelse return false);
+        }
+
+        fn recordAppend(self: *@This()) void {
+            self.enqueued += 1;
+            self.peak_depth = @max(self.peak_depth, self.len());
+        }
+
+        /// The caller owns any displaced item. Replacement reuses its node.
+        pub fn append(self: *@This(), gpa: Allocator, item: T, comptime on_full: OnFull) error{ Full, OutOfMemory }!?T {
+            if (self.isFull()) {
+                if (on_full == .reject) return error.Full;
+                const oldest = self.items.pop() orelse return error.Full;
+                self.items.appendAssumeCapacity(item);
+                self.recordAppend();
+                return oldest;
+            }
+            try self.items.append(gpa, item);
+            self.recordAppend();
+            return null;
+        }
+
+        pub fn appendAssumeCapacity(self: *@This(), item: T) error{Full}!void {
+            if (self.isFull()) return error.Full;
+            self.items.appendAssumeCapacity(item);
+            self.recordAppend();
+        }
+
+        pub fn pop(self: *@This()) ?T {
+            const item = self.items.pop() orelse return null;
+            self.consumed += 1;
+            return item;
+        }
+
+        pub fn clear(self: *@This()) void {
+            self.items.clear();
+        }
+    };
+}
+
 /// Thread safe queue.
 pub fn MutexQueue(comptime T: type) type {
     return struct {
         io: std.Io,
         mutex: std.Io.Mutex = .init,
         cond: std.Io.Condition = .init,
-        queue: Queue(T) = .{},
-        /// Maximum item count, independent of allocated nodes. Set at initialization.
-        limit: std.Io.Limit = .unlimited,
+        queue: BoundedQueue(T) = .{},
         /// Set by `close`. No further items are accepted.
         closed: bool = false,
         /// Optional callback to invoke when an item gets pushed
@@ -273,7 +356,7 @@ pub fn MutexQueue(comptime T: type) type {
         /// Allocate nodes on demand up to the item limit. A zero limit
         /// rejects every append.
         pub fn initBounded(io: std.Io, limit: usize) @This() {
-            return .{ .io = io, .limit = .limited(limit) };
+            return .{ .io = io, .queue = .init(limit) };
         }
 
         pub fn setNotify(self: *@This(), notify: ?Notify) void {
@@ -282,7 +365,7 @@ pub fn MutexQueue(comptime T: type) type {
 
         /// Preallocate n nodes without limiting subsequent growth.
         pub fn initCapacity(io: std.Io, gpa: Allocator, n: usize) Allocator.Error!@This() {
-            return .{ .io = io, .queue = try .initCapacity(gpa, n) };
+            return .{ .io = io, .queue = .{ .items = try .initCapacity(gpa, n) } };
         }
 
         /// Clear all allocated memory for the nodes. Does not free the
@@ -297,12 +380,13 @@ pub fn MutexQueue(comptime T: type) type {
         pub fn isFull(self: *@This()) bool {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            return self.fullLocked();
+            return self.queue.isFull();
         }
 
-        fn fullLocked(self: *@This()) bool {
-            const limit = self.limit.toInt() orelse return false;
-            return self.queue.len() >= limit;
+        pub fn stats(self: *@This()) QueueStats {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.queue.stats();
         }
 
         /// On error the caller retains ownership of the item.
@@ -329,20 +413,12 @@ pub fn MutexQueue(comptime T: type) type {
             self: *@This(),
             gpa: Allocator,
             item: T,
-            comptime on_full: enum { reject, replace_oldest },
+            comptime on_full: OnFull,
         ) AppendError!?T {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.closed) return error.Closed;
-            if (self.fullLocked()) {
-                if (on_full == .reject) return error.Full;
-                // Reuse the freed node so replacement cannot fail after eviction.
-                const oldest = self.queue.pop() orelse return error.Full;
-                self.queue.appendAssumeCapacity(item);
-                return oldest;
-            }
-            try self.queue.append(gpa, item);
-            return null;
+            return self.queue.append(gpa, item, on_full);
         }
 
         /// Requires a spare node if the queue is open and below its limit.
@@ -351,8 +427,7 @@ pub fn MutexQueue(comptime T: type) type {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 if (self.closed) return error.Closed;
-                if (self.fullLocked()) return error.Full;
-                self.queue.appendAssumeCapacity(item);
+                try self.queue.appendAssumeCapacity(item);
             }
             self.signal();
         }
@@ -402,7 +477,7 @@ pub fn MutexQueue(comptime T: type) type {
         pub fn empty(self: *@This()) bool {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            return self.queue.list.first == null;
+            return self.queue.empty();
         }
 
         /// Clear all the remaining items from the queue.
@@ -559,6 +634,9 @@ test "all append paths enforce the limit and replacement reuses the oldest node"
     try std.testing.expectEqual(3, q.pop().?);
     try std.testing.expect(!q.isFull());
     try q.appendAssumeCapacity(4);
+    try std.testing.expectEqual(QueueStats{ .depth = 1, .peak_depth = 1, .enqueued = 3, .consumed = 1 }, q.stats());
+    q.clear();
+    try std.testing.expectEqual(QueueStats{ .depth = 0, .peak_depth = 1, .enqueued = 3, .consumed = 1 }, q.stats());
     q.close();
     try std.testing.expectError(error.Closed, q.appendAssumeCapacity(5));
     try std.testing.expectError(error.Closed, q.appendOrReplaceOldestNoNotify(gpa, 5));
