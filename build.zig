@@ -66,7 +66,7 @@ const Modules = struct {
         });
         const deps = .{ .target = target, .optimize = optimize };
         const options: std.Build.Module.CreateOptions = .{
-            .root_source_file = b.path("src/root.zig"),
+            .root_source_file = b.path("src/core/root.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -108,7 +108,7 @@ fn setupExe(
     const exe = b.addExecutable(.{
         .name = "ztask",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = b.path("src/client/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{

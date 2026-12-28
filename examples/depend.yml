@@ -4,7 +4,7 @@ id: depend
 jobs:
   build:
     steps:
-      - command: "zig fmt --check ./*.zig src/*.zig"
+      - command: "zig fmt --check ./*.zig src"
       - command: "zig build"
     run_on: local
   test:
