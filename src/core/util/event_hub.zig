@@ -33,9 +33,24 @@ pub fn EventHub(comptime T: type) type {
         /// Wakes all threads waiting for a change in completed.
         callback_done: std.Io.Condition = .init,
 
+        /// Hub-local publication order. Filtered publications leave gaps.
+        pub const Sequence = u64;
+        pub const Delivery = struct {
+            sequence: Sequence,
+            event: T,
+        };
+
+        /// Last publication accepted while open, including those with no listeners.
+        pub fn currentSequence(self: *Hub) Sequence {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.totals.published;
+        }
+
         pub const Stats = struct {
             /// Publications while open, including those without subscribers.
-            published: u64 = 0,
+            /// Also the publication sequence. Never reset during the hub lifetime.
+            published: Sequence = 0,
             /// Successful enqueues across subscriptions, including replacements.
             delivered: u64 = 0,
             /// Intentional skips, counted once per rejecting subscription.
@@ -60,7 +75,7 @@ pub fn EventHub(comptime T: type) type {
 
         pub const CloseReason = enum { unsubscribed, hub_closed, overflow };
         pub const ReceiveResult = union(enum) {
-            event: T,
+            delivery: Delivery,
             lost: u64,
             closed: CloseReason,
         };
@@ -102,7 +117,9 @@ pub fn EventHub(comptime T: type) type {
             /// Guards the backlog and delivery state.
             mutex: std.Io.Mutex = .init,
             cond: std.Io.Condition = .init,
-            backlog: queue.BoundedQueue(T),
+            /// Immutable registration boundary. Only later publications are eligible.
+            start_sequence: Sequence,
+            backlog: queue.BoundedQueue(Delivery),
             delivery: DeliveryState = .{},
             overflow: OverflowPolicy,
             /// Immutable after registration.
@@ -146,7 +163,7 @@ pub fn EventHub(comptime T: type) type {
                 self.close();
                 std.debug.assert(self.hub.load(.acquire) == null);
                 // A closed queue cannot wait or hit a cancellation point.
-                while (self.backlog.pop()) |event| event.deinit(self.gpa);
+                while (self.backlog.pop()) |item| item.event.deinit(self.gpa);
                 self.backlog.deinit(self.gpa);
                 self.gpa.destroy(self);
             }
@@ -155,13 +172,13 @@ pub fn EventHub(comptime T: type) type {
             pub fn tryNext(self: *Subscriber) ?T {
                 self.mutex.lock(self.io) catch return null;
                 defer self.mutex.unlock(self.io);
-                return self.popEvent();
+                return (self.popDelivery() orelse return null).event;
             }
 
-            fn popEvent(self: *Subscriber) ?T {
-                const event = self.backlog.pop() orelse return null;
+            fn popDelivery(self: *Subscriber) ?Delivery {
+                const item = self.backlog.pop() orelse return null;
                 self.delivery.prefer_event = false;
-                return event;
+                return item;
             }
 
             /// Take ownership of the next event. Returns null on cancellation
@@ -177,7 +194,7 @@ pub fn EventHub(comptime T: type) type {
                 timeout: std.Io.Timeout,
             ) std.Io.Condition.WaitTimeoutError!?T {
                 return switch (try self.waitNext(timeout, false)) {
-                    .event => |event| event,
+                    .delivery => |item| item.event,
                     .closed => null,
                     .lost => unreachable,
                 };
@@ -206,7 +223,7 @@ pub fn EventHub(comptime T: type) type {
 
             /// Readers share one stream. Only receive methods acknowledge loss.
             /// Loss is reported before the backlog without locating the gap.
-            /// The caller owns returned events.
+            /// The caller owns delivery.event.
             pub fn receive(self: *Subscriber) error{Canceled}!ReceiveResult {
                 return self.receiveTimeout(.none) catch |err| switch (err) {
                     error.Timeout => unreachable,
@@ -252,7 +269,7 @@ pub fn EventHub(comptime T: type) type {
                         return .{ .lost = lost };
                     }
                 }
-                if (self.popEvent()) |event| return .{ .event = event };
+                if (self.popDelivery()) |item| return .{ .delivery = item };
                 if (self.delivery.close_reason) |reason| return .{ .closed = reason };
                 return null;
             }
@@ -304,8 +321,8 @@ pub fn EventHub(comptime T: type) type {
             /// Called under the hub mutex. Only the last subscriber may take
             /// the original event.
             fn deliver(self: *Subscriber, hub: *Hub, event: T, last: bool) Outcome {
-                var discarded: ?T = null;
-                defer if (discarded) |old| old.deinit(self.gpa);
+                var discarded: ?Delivery = null;
+                defer if (discarded) |old| old.event.deinit(self.gpa);
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
 
@@ -324,10 +341,11 @@ pub fn EventHub(comptime T: type) type {
                         return .retained;
                     },
                 };
-                discarded = self.backlog.append(self.gpa, copy, .replace_oldest) catch |err| switch (err) {
+                const item: Delivery = .{ .sequence = hub.totals.published, .event = copy };
+                discarded = self.backlog.append(self.gpa, item, .replace_oldest) catch |err| switch (err) {
                     error.Full => unreachable, // Capacity is positive.
                     error.OutOfMemory => {
-                        if (!last) discarded = copy;
+                        if (!last) discarded = item;
                         self.allocationFailed(hub);
                         return .retained;
                     },
@@ -392,6 +410,7 @@ pub fn EventHub(comptime T: type) type {
                 .io = self.io,
                 .gpa = self.gpa,
                 .hub = .init(self),
+                .start_sequence = self.totals.published,
                 .backlog = .init(options.capacity),
                 .overflow = options.overflow,
                 .filter = options.filter,
@@ -485,6 +504,12 @@ pub fn EventHub(comptime T: type) type {
 }
 
 const TestEvent = struct {
+    pub const Filter = struct {
+        skip_empty: bool = false,
+        pub fn matches(self: *const Filter, event: *const TestEvent) bool {
+            return !self.skip_empty or event.data.len != 0;
+        }
+    };
     data: []u8,
 
     pub fn clone(self: @This(), gpa: std.mem.Allocator) !@This() {
@@ -838,6 +863,12 @@ test "concurrent publishers stay within the default queue bound" {
     Publisher.publish(&hub);
     thread.join();
     try std.testing.expectEqual(1024, sub.len());
+    try std.testing.expectEqual(512, sub.tryReceive().?.lost);
+    for (513..1537) |expected| {
+        const item = sub.tryReceive().?.delivery;
+        defer item.event.deinit(std.testing.allocator);
+        try std.testing.expectEqual(expected, item.sequence);
+    }
     try std.testing.expect(!sub.isClosed());
 }
 
@@ -862,4 +893,34 @@ test "overflow schedules a wake even when no delivery wake is pending" {
     hub.publish(.{ .data = &.{} });
     try std.testing.expectEqual(1, ctx.calls);
     try std.testing.expect(sub.hub.load(.acquire) == null);
+}
+
+test "registration and filtering preserve global publication order without reporting loss" {
+    const gpa = std.testing.allocator;
+    var hub = EventHub(TestEvent).init(std.testing.io, gpa);
+    defer hub.deinit();
+    try std.testing.expectEqual(0, hub.currentSequence());
+    hub.publish(.{ .data = &.{} });
+    const all = try hub.subscribe();
+    defer all.deinit();
+    try std.testing.expectEqual(1, all.start_sequence);
+    hub.publish(.{ .data = &.{} });
+    const filtered = try hub.subscribeWithOptions(.{ .filter = .{ .skip_empty = true } });
+    defer filtered.deinit();
+    try std.testing.expectEqual(2, filtered.start_sequence);
+    hub.publish(.{ .data = &.{} });
+    hub.publish(.{ .data = try gpa.dupe(u8, "shared") });
+    hub.close();
+    hub.publish(.{ .data = &.{} });
+    try std.testing.expectEqual(4, hub.currentSequence());
+    for (2..5) |expected| {
+        const item = (try all.receive()).delivery;
+        defer item.event.deinit(gpa);
+        try std.testing.expectEqual(expected, item.sequence);
+    }
+    const item = filtered.tryReceive().?.delivery;
+    defer item.event.deinit(gpa);
+    try std.testing.expectEqual(4, item.sequence);
+    try std.testing.expectEqualStrings("shared", item.event.data);
+    try std.testing.expectEqual(0, filtered.lossCount());
 }
