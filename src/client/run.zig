@@ -1256,6 +1256,7 @@ pub fn inErrorSet(err: anyerror, comptime E: type) bool {
 }
 
 test {
+    _ = Model;
     _ = LocalConsole;
     _ = human;
 }

@@ -61,6 +61,9 @@ pub const Model = struct {
 
     taskmanager: *core.TaskManager,
     events: *core.TaskManager.EventHub.Subscriber,
+    /// Retry after a failed snapshot refresh, even if the revision is unchanged.
+    recovery_pending: bool = false,
+    stale_progress_through: core.TaskManager.EventHub.Sequence = 0,
     snapshot: UiSnapshot,
 
     /// Active TUI section
@@ -362,24 +365,51 @@ pub const Model = struct {
     /// Handle tick event
     fn onTick(self: *Model, ctx: *vxfw.EventContext) anyerror!void {
         self.checkInfo();
-        try self.requestSnapshot();
-        try self.handleSubscriberEvents();
+        try self.refresh();
         try ctx.queueRefresh();
     }
 
-    /// Pop and show all events from this subscriber.
+    fn refresh(self: *Model) !void {
+        try self.handleSubscriberEvents();
+        try self.requestSnapshot();
+        self.recovery_pending = false;
+    }
+
     fn handleSubscriberEvents(self: *Model) !void {
-        while (self.events.tryNext()) |ev| switch (ev) {
+        var missed: u64 = 0;
+        defer if (missed != 0) log.debug("Missed {d} TUI events, refreshing task state", .{missed});
+        // Budget one loss report per queued event and one for an empty queue.
+        const budget = self.events.len() *| 2 +| 1;
+        for (0..budget) |_| {
+            const result = self.events.tryReceive() orelse break;
+            switch (result) {
+                .lost => |count| {
+                    missed +|= count;
+                    self.recovery_pending = true;
+                    self.sync_progress.clearRetainingCapacity();
+                    self.stale_progress_through = self.taskmanager.eventStats().published;
+                },
+                .closed => break,
+                .delivery => |item| {
+                    defer item.event.deinit(self.taskmanager.gpa);
+                    if (item.event == .sync_progress and
+                        item.sequence <= self.stale_progress_through) continue;
+                    try self.handleEvent(item.event);
+                },
+            }
+        }
+    }
+
+    fn handleEvent(self: *Model, ev: core.TaskManager.Event) !void {
+        switch (ev) {
             .run_finished => |r| try self.setInfo(
                 "Finished task {x} ({s})",
                 .{ r.task_id, @tagName(r.status) },
             ),
             .info => |e| {
-                defer self.gpa.free(e.msg);
                 try self.setInfo("Info: task {x} {s}", .{ e.task_id, e.msg });
             },
             .err => |e| {
-                defer if (e.msg) |m| self.gpa.free(m);
                 try self.setInfo("Error {s}: '{s}'", .{
                     @tagName(e.scope),
                     e.msg orelse @errorName(e.err),
@@ -425,7 +455,7 @@ pub const Model = struct {
                 },
             },
             .wake => {},
-        };
+        }
     }
 
     /// Request a snapshot of the UI from TaskManager.
@@ -435,7 +465,7 @@ pub const Model = struct {
 
         // Update task list
         var list_rebuilt = false;
-        if (self.tasks_revision != self.taskmanager.tasksRevision()) {
+        if (self.recovery_pending or self.tasks_revision != self.taskmanager.tasksRevision()) {
             // Keep the displayed list valid if either allocation fails.
             _ = self.arena_list_next.reset(.retain_capacity);
             const arena = self.arena_list_next.allocator();
@@ -896,9 +926,7 @@ pub const Model = struct {
     /// Set info text and restart the info display time
     fn setInfo(self: *Model, comptime fmt: []const u8, args: anytype) !void {
         if (self.confirm != null) return;
-        if (self.info.text) |t| self.gpa.free(t);
-        self.info.text = try std.fmt.allocPrint(self.gpa, fmt, args);
-        self.info.timestamp = std.Io.Timestamp.now(self.taskmanager.io, .real).toSeconds();
+        self.setInfoOwned(try std.fmt.allocPrint(self.gpa, fmt, args));
     }
 
     /// Set info text from owned data, taking over the ownership.
@@ -2238,4 +2266,91 @@ fn truncateWithEllipsis(
     if (s.len <= max_len) return s;
     if (max_len <= 3) return try arena.dupe(u8, s[0..max_len]);
     return try std.fmt.allocPrint(arena, "{s}...", .{s[0 .. max_len - 3]});
+}
+
+test "event loss refreshes unchanged task state and clears stale transfer progress" {
+    var env = try core.testing.TestEnv.init();
+    defer env.deinit();
+    const tm = try core.TaskManager.initWithOptions(env.io, env.gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    const path = try env.createTaskFile("loss.yml",
+        \\name: recovery
+        \\id: 501
+        \\jobs:
+        \\  noop:
+        \\    steps: []
+    );
+    defer env.gpa.free(path);
+    _ = try tm.loadOrCreateWithPath(path, .{});
+    var failing = std.testing.FailingAllocator.init(env.gpa, .{});
+    const model = try Model.init(failing.allocator(), tm);
+    defer model.deinit();
+    const small = try tm.subscribeEventsWithOptions(.{ .capacity = 1, .overflow = .drop_newest });
+    model.events.deinit();
+    model.events = small;
+    try model.refresh();
+    const old_list = model.snapshot.tasks.ptr;
+    const old_detail = model.snapshot.selected_task.?.task_id.ptr;
+    const revision = model.tasks_revision;
+    const progress: core.TaskManager.Event = .{ .sync_progress = .{
+        .task_id = 501,
+        .dispatch_id = 1,
+        .mode = .ephemeral,
+        .direction = .push,
+        .leg = .workspace,
+        .phase = .progress,
+        .files_done = 1,
+        .bytes_done = 3,
+        .duration_ms = 1,
+    } };
+    tm.event_hub.publish(progress);
+    try model.refresh();
+    try std.testing.expect(model.sync_progress.contains(1));
+    try std.testing.expectEqual(old_list, model.snapshot.tasks.ptr);
+
+    // Keep progress queued while its final notification is dropped.
+    tm.event_hub.publish(progress);
+    var finished = progress;
+    finished.sync_progress.phase = .finished;
+    tm.event_hub.publish(finished);
+    tm.event_hub.publish(.wake);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, model.refresh());
+    try std.testing.expect(model.recovery_pending);
+    try std.testing.expectEqual(2, small.lossCount());
+    try std.testing.expectEqual(old_list, model.snapshot.tasks.ptr);
+    try std.testing.expectEqual(0, model.sync_progress.count());
+
+    failing.fail_index = std.math.maxInt(usize);
+    tm.event_hub.publish(progress);
+    try model.refresh();
+    try std.testing.expect(model.sync_progress.contains(1));
+    try std.testing.expect(!model.recovery_pending);
+    try std.testing.expectEqual(revision, model.tasks_revision);
+    try std.testing.expect(old_list != model.snapshot.tasks.ptr);
+    try std.testing.expect(old_detail != model.snapshot.selected_task.?.task_id.ptr);
+    try std.testing.expect(model.info.text == null);
+    const recovered = model.snapshot.tasks.ptr;
+    try model.refresh();
+    try std.testing.expectEqual(recovered, model.snapshot.tasks.ptr);
+}
+
+test "TUI receives loss even when no events could be queued" {
+    var env = try core.testing.TestEnv.init();
+    defer env.deinit();
+    var failing = std.testing.FailingAllocator.init(env.gpa, .{});
+    const tm = try core.TaskManager.initWithOptions(env.io, failing.allocator(), 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    const model = try Model.init(env.gpa, tm);
+    defer model.deinit();
+    failing.fail_index = failing.alloc_index;
+    tm.event_hub.publish(.wake);
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(0, model.events.len());
+    try model.refresh();
+    try std.testing.expect(model.info.text == null);
+    try std.testing.expect(model.events.tryReceive() == null);
+    tm.event_hub.publish(.{ .info = .{ .task_id = 1, .msg = try tm.gpa.dupe(u8, "resumed") } });
+    try model.refresh();
+    try std.testing.expectEqualStrings("Info: task 1 resumed", model.info.text.?);
 }
