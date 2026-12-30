@@ -398,11 +398,23 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout.interface;
 
+    var stderr_buffer: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+    var stream: RunEvents = .{
+        .events = events,
+        .out = out,
+        .err_out = &stderr.interface,
+        .selected = started,
+        .verbose = options.verbose,
+    };
+    const interval: std.Io.Duration = .fromMilliseconds(50);
     const interrupt_interval: std.Io.Timeout = .{
-        .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake },
+        .duration = .{ .raw = interval, .clock = .awake },
     };
 
     while (!tui_input.Sig.interrupted()) {
+        stream.warnIfReady(task_manager.terminalActive());
+        // Completion never depends on delivery of run_finished.
         if (!starts.has_triggers and tasksInactive(task_manager, started)) break;
 
         if (input_loop) |l| {
@@ -415,15 +427,16 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
                 .wake => {},
             }
             if (!wake_state.consume()) continue;
-            try drainRunEvents(gpa, events, out, started, options.verbose);
+            // A coalesced wake may cover more than one batch.
+            if (try stream.drain(null, false)) wake_state.post();
+        } else if (stream.closed) {
+            try std.Io.sleep(io, interval, .awake);
         } else {
-            const event = events.nextTimeout(interrupt_interval) catch |err| switch (err) {
+            const first = events.receiveTimeout(interrupt_interval) catch |err| switch (err) {
                 error.Timeout => continue,
                 error.Canceled => break,
-            } orelse break;
-            const verbose = options.verbose and !task_manager.terminalActive();
-            try handleRunEvent(gpa, event, out, started, verbose);
-            try drainRunEvents(gpa, events, out, started, verbose);
+            };
+            _ = try stream.drain(first, task_manager.terminalActive());
         }
         try out.flush();
     }
@@ -431,7 +444,9 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
     // Stop any tasks that might be still running
     task_manager.stopAllTasks();
     task_manager.waitUntilIdle(.none) catch {};
-    try drainRunEvents(gpa, events, out, started, options.verbose);
+    // Freeze the backlog after the last task settles, then drain it fully.
+    events.close();
+    while (try stream.drain(null, task_manager.terminalActive())) {}
     try out.flush();
     if (start_failed) return error.TaskStartFailed;
     return;
@@ -439,7 +454,6 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
 
 /// Handle a single task event and print the verbose status lines.
 fn handleRunEvent(
-    gpa: std.mem.Allocator,
     ev: TaskManager.Event,
     out: *std.Io.Writer,
     selected: []const SelectedTask,
@@ -455,7 +469,6 @@ fn handleRunEvent(
             );
         },
         .info => |e| {
-            defer gpa.free(e.msg);
             if (!verbose) return;
             const sel = submission.find(selected, e.task_id) orelse return;
             try out.print(
@@ -464,7 +477,6 @@ fn handleRunEvent(
             );
         },
         .err => |e| {
-            defer if (e.msg) |m| gpa.free(m);
             if (!verbose and e.err != error.TerminalFailed) return;
             try out.print("{s:<12} scope={s} ({s})\n", .{
                 "error",
@@ -496,17 +508,56 @@ fn handleRunEvent(
     }
 }
 
-/// Drain the task events and print the verbose status lines.
-fn drainRunEvents(
-    gpa: std.mem.Allocator,
+const RunEvents = struct {
     events: *TaskManager.EventHub.Subscriber,
     out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
     selected: []const SelectedTask,
     verbose: bool,
-) !void {
-    while (events.tryNext()) |ev|
-        try handleRunEvent(gpa, ev, out, selected, verbose);
-}
+    closed: bool = false,
+    warning: enum { none, pending, shown } = .none,
+
+    const batch_size = 64;
+
+    /// Take ownership of the optional blocking receive result. Return true
+    /// when the budget was exhausted and another drain may be necessary.
+    fn drain(self: *RunEvents, first: ?TaskManager.EventHub.ReceiveResult, attached: bool) !bool {
+        var missed: u64 = 0;
+        defer {
+            if (missed != 0) {
+                std.log.debug("CLI missed {d} task events", .{missed});
+                if (self.verbose and self.warning == .none) self.warning = .pending;
+            }
+            self.warnIfReady(attached);
+        }
+        for (0..batch_size) |i| {
+            const result = (if (i == 0 and first != null)
+                first
+            else
+                self.events.tryReceive()) orelse return false;
+            switch (result) {
+                .delivery => |item| {
+                    defer item.event.deinit(self.events.gpa);
+                    try handleRunEvent(item.event, self.out, self.selected, self.verbose and !attached);
+                },
+                .lost => |count| missed +|= count,
+                .closed => |reason| {
+                    std.log.debug("CLI event subscription closed ({s})", .{@tagName(reason)});
+                    self.closed = true;
+                    return false;
+                },
+            }
+        }
+        return true;
+    }
+
+    fn warnIfReady(self: *RunEvents, attached: bool) void {
+        if (attached or self.warning != .pending) return;
+        self.warning = .shown;
+        self.err_out.writeAll("warning: missed task events\n") catch return;
+        self.err_out.flush() catch {};
+    }
+};
 
 /// Check if all the started tasks are inactive.
 fn tasksInactive(task_manager: *TaskManager, selected: []const SelectedTask) bool {
