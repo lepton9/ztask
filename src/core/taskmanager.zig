@@ -359,6 +359,34 @@ pub const TaskManager = struct {
         return self.event_hub.subscribeWithOptions(options);
     }
 
+    pub const TaskListSubscription = struct {
+        subscriber: *EventHub.Subscriber,
+        snapshot: snap.TaskList,
+
+        /// Release the subscription.
+        pub fn deinit(self: @This()) void {
+            self.subscriber.deinit();
+        }
+    };
+
+    /// Subscribe to future events. Build and copy the
+    /// current task list revision.
+    pub fn subscribeWithSnapshot(
+        self: *TaskManager,
+        arena: std.mem.Allocator,
+        options: EventHub.SubscribeOptions,
+    ) !TaskListSubscription {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const subscriber = try self.subscribeEventsWithOptions(options);
+        errdefer subscriber.deinit();
+        return .{
+            .subscriber = subscriber,
+            .snapshot = try self.buildTaskListLocked(arena),
+        };
+    }
+
     /// Close delivery and wake readers.
     pub fn unsubscribeEvents(self: *TaskManager, subscriber: *EventHub.Subscriber) void {
         self.event_hub.unsubscribe(subscriber);
@@ -1540,13 +1568,14 @@ pub const TaskManager = struct {
     }
 
     /// Copy the task list and its revision under one lock.
-    pub fn buildTaskList(
-        self: *TaskManager,
-        arena: std.mem.Allocator,
-    ) !snap.TaskList {
+    pub fn buildTaskList(self: *TaskManager, arena: std.mem.Allocator) !snap.TaskList {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        return self.buildTaskListLocked(arena);
+    }
 
+    /// Caller holds the manager mutex.
+    fn buildTaskListLocked(self: *TaskManager, arena: std.mem.Allocator) !snap.TaskList {
         const tasks = blk: {
             var tasks = try arena.alloc(
                 snap.TaskSnapshot,

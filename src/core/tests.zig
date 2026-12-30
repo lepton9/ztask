@@ -72,6 +72,36 @@ fn waitSyncPhase(
     }
 }
 
+test "examples" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const io = env.io;
+    const gpa = env.gpa;
+    const cwd = std.Io.Dir.cwd();
+
+    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
+        .data_dir = env.data_dir,
+    });
+    defer task_manager.deinit();
+
+    const examples_dir = "examples";
+    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var it = dir.iterate();
+
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        const task_path = try std.fs.path.join(gpa, &.{
+            examples_dir,
+            entry.name,
+        });
+        defer gpa.free(task_path);
+
+        _ = try task_manager.loadOrCreateWithPath(task_path, .{});
+    }
+}
+
 test "task_to_yaml_parsed" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2833,8 +2863,9 @@ test "retrigger refreshes a finalizing task list entry" {
     defer replacement.deinit();
     try expect(replacement.msg.run_job.job_id != dispatch_id);
     try expect(tm.tasksRevision() != finalizing_revision);
-    const tasks = (try tm.buildTaskList(arena.allocator())).tasks;
-    try expect(findTask(tasks, task_id).?.status == .running);
+    const client = try tm.subscribeWithSnapshot(arena.allocator(), .{});
+    defer client.deinit();
+    try expect(findTask(client.snapshot.tasks, task_id).?.status == .running);
 }
 
 test "remote artifacts publish with and without workspace sync" {
@@ -3058,36 +3089,6 @@ fn checkAttachedCancellation(ready: bool) !void {
     try conn.expectJobFinish(2, true);
 }
 
-test "examples" {
-    var env: TestEnv = try .init();
-    defer env.deinit();
-    const io = env.io;
-    const gpa = env.gpa;
-    const cwd = std.Io.Dir.cwd();
-
-    const task_manager = try TaskManager.initWithOptions(io, gpa, 5, .{
-        .data_dir = env.data_dir,
-    });
-    defer task_manager.deinit();
-
-    const examples_dir = "examples";
-    var dir = try cwd.openDir(io, examples_dir, .{ .iterate = true });
-    defer dir.close(io);
-
-    var it = dir.iterate();
-
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const task_path = try std.fs.path.join(gpa, &.{
-            examples_dir,
-            entry.name,
-        });
-        defer gpa.free(task_path);
-
-        _ = try task_manager.loadOrCreateWithPath(task_path, .{});
-    }
-}
-
 test "subscribe and detach while the manager keeps running" {
     var env: TestEnv = try .init();
     defer env.deinit();
@@ -3189,4 +3190,62 @@ test "task list revisions survive independent reads and failed refreshes" {
     const deleted = try tm.buildTaskList(alloc);
     try expect(deleted.revision != unsaved.revision);
     try expectEqual(0, deleted.tasks.len);
+}
+
+fn loadStartupTask(env: *TestEnv, tm: *TaskManager) !void {
+    const path = try env.createTaskFile("startup.yml",
+        \\name: startup
+        \\id: 501
+        \\jobs:
+        \\  noop:
+        \\    steps: []
+    );
+    defer env.gpa.free(path);
+    _ = try tm.loadOrCreateWithPath(path, .{});
+}
+
+test "clients racing a task edit see matching names and revisions" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const tm = try TaskManager.initWithOptions(env.io, env.gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    try loadStartupTask(&env, tm);
+    const before = tm.tasksRevision();
+
+    const Client = struct {
+        arena: std.heap.ArenaAllocator,
+        result: anyerror!TaskManager.TaskListSubscription = error.NotStarted,
+
+        fn connect(self: *@This(), manager: *TaskManager, start: *std.Io.Event) void {
+            start.waitUncancelable(manager.io);
+            self.result = manager.subscribeWithSnapshot(self.arena.allocator(), .{});
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.result) |client| client.deinit() else |_| {}
+            self.arena.deinit();
+        }
+    };
+    var clients: [2]Client = @splat(.{ .arena = std.heap.ArenaAllocator.init(env.gpa) });
+    defer for (&clients) |*client| client.deinit();
+    var start: std.Io.Event = .unset;
+    {
+        const first = try std.Thread.spawn(.{}, Client.connect, .{ &clients[0], tm, &start });
+        defer first.join();
+        errdefer start.set(env.io);
+        const second = try std.Thread.spawn(.{}, Client.connect, .{ &clients[1], tm, &start });
+        defer second.join();
+        start.set(env.io);
+        try tm.applyEditedTask("501", "501", "edited");
+    }
+    const after = tm.tasksRevision();
+    try expect(before != after);
+    tm.event_hub.publish(.wake);
+    for (&clients) |*client| {
+        const initial = try client.result;
+        const snapshot = initial.snapshot;
+        try expect(snapshot.revision == before or snapshot.revision == after);
+        try expectEqualStrings(if (snapshot.revision == before) "startup" else "edited", snapshot.tasks[0].meta.name);
+        try expect(initial.subscriber.tryNext().? == .wake);
+    }
 }

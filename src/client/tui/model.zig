@@ -55,13 +55,13 @@ pub const Model = struct {
     arena_list: std.heap.ArenaAllocator,
     /// Swapped with `arena_list`.
     arena_list_next: std.heap.ArenaAllocator,
-    tasks_revision: ?u64 = null,
+    tasks_revision: u64,
 
     task_split: *TaskSplit,
 
     taskmanager: *core.TaskManager,
     events: *core.TaskManager.EventHub.Subscriber,
-    snapshot: UiSnapshot = undefined,
+    snapshot: UiSnapshot,
 
     /// Active TUI section
     active: ActiveArea = .status,
@@ -114,18 +114,30 @@ pub const Model = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, manager: *core.TaskManager) !*Model {
-        const events = try manager.subscribeEvents();
-        errdefer events.deinit();
         const model = try gpa.create(Model);
+        errdefer gpa.destroy(model);
+        const split = try TaskSplit.init(gpa, model);
+        errdefer gpa.destroy(split);
+        var list_arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer list_arena.deinit();
+        const initial = try manager.subscribeWithSnapshot(list_arena.allocator(), .{});
+        errdefer initial.deinit();
+        try split.buildTaskList(list_arena.allocator(), initial.snapshot.tasks);
         model.* = .{
             .gpa = gpa,
             .arena_task = std.heap.ArenaAllocator.init(gpa),
             .arena_task_next = std.heap.ArenaAllocator.init(gpa),
-            .arena_list = std.heap.ArenaAllocator.init(gpa),
+            .arena_list = list_arena,
             .arena_list_next = std.heap.ArenaAllocator.init(gpa),
-            .task_split = try .init(gpa, model),
+            .task_split = split,
             .taskmanager = manager,
-            .events = events,
+            .events = initial.subscriber,
+            .tasks_revision = initial.snapshot.revision,
+            .snapshot = .{
+                .tasks = initial.snapshot.tasks,
+                .status = try manager.getStatus(),
+                .updated = std.Io.Timestamp.now(manager.io, .real).toSeconds(),
+            },
         };
         return model;
     }
