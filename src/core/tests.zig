@@ -2088,7 +2088,7 @@ test "manager_last_finished_run" {
     defer arena_state.deinit();
 
     // Nothing is recorded before the task has run
-    var tasks = try task_manager.buildTaskList(arena_state.allocator());
+    var tasks = (try task_manager.buildTaskList(arena_state.allocator())).tasks;
     try expect(findTask(tasks, task_id).?.last_run == null);
     _ = arena_state.reset(.retain_capacity);
 
@@ -2099,7 +2099,7 @@ test "manager_last_finished_run" {
 
         // The record of the previous finished run survives starting a rerun
         if (i == 1) {
-            tasks = try task_manager.buildTaskList(arena_state.allocator());
+            tasks = (try task_manager.buildTaskList(arena_state.allocator())).tasks;
             try expect(findTask(tasks, task_id).?.last_run.?.run_id == first_run_id);
             _ = arena_state.reset(.retain_capacity);
         }
@@ -2122,7 +2122,7 @@ test "manager_last_finished_run" {
         }
         const run_id = detail.past_runs[0].state.completed.run_id.?;
 
-        tasks = try task_manager.buildTaskList(arena_state.allocator());
+        tasks = (try task_manager.buildTaskList(arena_state.allocator())).tasks;
         const last_run = findTask(tasks, task_id).?.last_run.?;
         try expect(last_run.run_id == run_id);
         try expect(last_run.status == .success);
@@ -2131,7 +2131,7 @@ test "manager_last_finished_run" {
     }
 
     // A second finished run replaces the recorded first run
-    const tasks_final = try task_manager.buildTaskList(arena_state.allocator());
+    const tasks_final = (try task_manager.buildTaskList(arena_state.allocator())).tasks;
     try expect(tasks_final.len == 1);
     try expect(tasks_final[0].last_run.?.run_id != first_run_id);
     try expect(tasks_final[0].last_run.?.status == .success);
@@ -2578,8 +2578,9 @@ test "apply_edited_task" {
     try task_manager.waitUntilIdle(idle_timeout);
 
     // A name change applies and the task is unloaded for reload
+    const before_edit = task_manager.tasksRevision();
     try task_manager.applyEditedTask("501", "501", "task-renamed");
-    try expect(task_manager.tasksModified());
+    try expect(task_manager.tasksRevision() != before_edit);
     try expect(std.mem.eql(
         u8,
         task_manager.datastore.tasks.get("501").?.name,
@@ -2706,8 +2707,12 @@ test "remote workspace sync phases keep dependent jobs waiting for the pull" {
                 const jobs = (detail.active_run orelse return error.NoActiveRun).jobs;
                 try expect(jobs[1].status == .pending);
                 if (jobs[0].status == expected) {
-                    if (expected == .finalizing) try expect(jobs[0].post_job_activity == .workspace_pull);
-                    return;
+                    if (expected != .finalizing) return;
+                    // The transfer-start event can arrive after finalization begins.
+                    if (jobs[0].post_job_activity) |activity| {
+                        try expect(activity == .workspace_pull);
+                        return;
+                    }
                 }
                 try std.Io.sleep(manager_.io, .fromMilliseconds(10), .awake);
             }
@@ -2813,23 +2818,22 @@ test "retrigger refreshes a finalizing task list entry" {
     try expectEqual(protocol.SyncCompression.none, pull.msg.sync_begin.compression);
     try expect(pull.msg.sync_begin.direction == .pull);
 
-    // Leave the pull open and consume the task-list invalidation for finalizing.
+    // Leave the pull open and remember the revision showing finalization.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    for (0..200) |_| {
+    const finalizing_revision = for (0..200) |_| {
         _ = arena.reset(.retain_capacity);
-        const tasks = try tm.buildTaskList(arena.allocator());
-        if (findTask(tasks, task_id).?.status == .finalizing) break;
+        const list = try tm.buildTaskList(arena.allocator());
+        if (findTask(list.tasks, task_id).?.status == .finalizing) break list.revision;
         try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     } else return error.ExpectedFinalizingTask;
-    try expect(!tm.tasksModified());
 
     sink.emit(sink.ptr, event);
     const replacement = try conn.readMsg(.run_job);
     defer replacement.deinit();
     try expect(replacement.msg.run_job.job_id != dispatch_id);
-    try expect(tm.tasksModified());
-    const tasks = try tm.buildTaskList(arena.allocator());
+    try expect(tm.tasksRevision() != finalizing_revision);
+    const tasks = (try tm.buildTaskList(arena.allocator())).tasks;
     try expect(findTask(tasks, task_id).?.status == .running);
 }
 
@@ -3113,4 +3117,76 @@ test "subscribe and detach while the manager keeps running" {
     try expect(events.tryNext() == null);
     try expect(replacement.tryNext().? == .wake);
     try expect(manager.running.load(.seq_cst));
+}
+
+test "task list revisions survive independent reads and failed refreshes" {
+    var env: TestEnv = try .init();
+    defer env.deinit();
+    const tm = try TaskManager.initWithOptions(env.io, env.gpa, 1, .{ .data_dir = env.data_dir });
+    defer tm.deinit();
+    var arena = std.heap.ArenaAllocator.init(env.gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const first = try tm.buildTaskList(alloc);
+    const second = try tm.buildTaskList(alloc);
+    try expectEqual(first.revision, second.revision);
+    try expectEqual(0, first.tasks.len);
+
+    const path = try env.createTaskFile("revision.yml",
+        \\name: original
+        \\id: 501
+        \\jobs:
+        \\  noop:
+        \\    steps: []
+    );
+    defer env.gpa.free(path);
+    _ = try tm.loadOrCreateWithPath(path, .{});
+    const refreshed = try tm.buildTaskList(alloc);
+    try expect(refreshed.revision != first.revision);
+    try expect(tm.tasksRevision() != second.revision);
+    var failing = std.testing.FailingAllocator.init(env.gpa, .{ .fail_index = 0 });
+    try expectError(error.OutOfMemory, tm.buildTaskList(failing.allocator()));
+    const retry = try tm.buildTaskList(alloc);
+    try expectEqual(refreshed.revision, retry.revision);
+    try expectEqual(retry.revision, tm.tasksRevision());
+    try expectEqual(1, retry.tasks.len);
+
+    // Whichever side acquires the mutex first, the revision must describe
+    // the copied name, even after the writer releases the original metadata.
+    const Writer = struct {
+        fn edit(manager: *TaskManager) void {
+            manager.applyEditedTask("501", "501", "edited") catch unreachable;
+        }
+    };
+    const writer = try std.Thread.spawn(.{}, Writer.edit, .{tm});
+    const concurrent = blk: {
+        defer writer.join();
+        break :blk try tm.buildTaskList(alloc);
+    };
+    const edited = try tm.buildTaskList(alloc);
+    try expect(edited.revision != retry.revision);
+    const was_original = concurrent.revision == retry.revision;
+    if (!was_original) try expectEqual(edited.revision, concurrent.revision);
+    try std.testing.expectEqualStrings(if (was_original) "original" else "edited", concurrent.tasks[0].meta.name);
+    try std.testing.expectEqualStrings("original", retry.tasks[0].meta.name);
+    try std.testing.expectEqualStrings("edited", edited.tasks[0].meta.name);
+
+    // A directory at the metadata path forces persistence to fail after
+    // the in-memory edit. Readers still need to see the changed name.
+    const cwd = std.Io.Dir.cwd();
+    const meta_path = try tm.datastore.taskMetaPath(alloc, "501");
+    try cwd.deleteFile(env.io, meta_path);
+    try cwd.createDirPath(env.io, meta_path);
+    if (tm.applyEditedTask("501", "501", "unsaved")) |_| {
+        return error.ExpectedWriteFailure;
+    } else |_| {}
+    const unsaved = try tm.buildTaskList(alloc);
+    try expect(unsaved.revision != edited.revision);
+    try std.testing.expectEqualStrings("unsaved", unsaved.tasks[0].meta.name);
+    try cwd.deleteDir(env.io, meta_path);
+
+    try tm.deleteTask("501");
+    const deleted = try tm.buildTaskList(alloc);
+    try expect(deleted.revision != unsaved.revision);
+    try expectEqual(0, deleted.tasks.len);
 }

@@ -30,6 +30,11 @@ pub const LastRun = struct {
     status: data.TaskRunStatus,
 };
 
+pub const TaskList = struct {
+    revision: u64,
+    tasks: []TaskSnapshot,
+};
+
 pub const TaskSnapshot = struct {
     meta: data.TaskMetadata,
     status: TaskStatus,

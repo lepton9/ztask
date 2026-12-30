@@ -51,8 +51,11 @@ pub const Model = struct {
     /// Spare arena the next selected task state is built in, so the
     /// currently displayed state stays valid until the build succeeds.
     arena_task_next: std.heap.ArenaAllocator,
-    /// Arena for the task list
+    /// Arena for the task list.
     arena_list: std.heap.ArenaAllocator,
+    /// Swapped with `arena_list`.
+    arena_list_next: std.heap.ArenaAllocator,
+    tasks_revision: ?u64 = null,
 
     task_split: *TaskSplit,
 
@@ -119,6 +122,7 @@ pub const Model = struct {
             .arena_task = std.heap.ArenaAllocator.init(gpa),
             .arena_task_next = std.heap.ArenaAllocator.init(gpa),
             .arena_list = std.heap.ArenaAllocator.init(gpa),
+            .arena_list_next = std.heap.ArenaAllocator.init(gpa),
             .task_split = try .init(gpa, model),
             .taskmanager = manager,
             .events = events,
@@ -141,6 +145,7 @@ pub const Model = struct {
         self.arena_task.deinit();
         self.arena_task_next.deinit();
         self.arena_list.deinit();
+        self.arena_list_next.deinit();
         self.gpa.destroy(self.task_split);
         self.gpa.destroy(self);
     }
@@ -418,13 +423,15 @@ pub const Model = struct {
 
         // Update task list
         var list_rebuilt = false;
-        if (self.taskmanager.tasksModified()) {
-            _ = self.arena_list.reset(.retain_capacity);
-            const arena = self.arena_list.allocator();
-            const tasks = try self.taskmanager.buildTaskList(arena);
-            self.snapshot.tasks = tasks;
-            self.snapshot.updated = std.Io.Timestamp.now(self.taskmanager.io, .real).toSeconds();
-            try self.task_split.buildTaskList(arena);
+        if (self.tasks_revision != self.taskmanager.tasksRevision()) {
+            // Keep the displayed list valid if either allocation fails.
+            _ = self.arena_list_next.reset(.retain_capacity);
+            const arena = self.arena_list_next.allocator();
+            const list = try self.taskmanager.buildTaskList(arena);
+            try self.task_split.buildTaskList(arena, list.tasks);
+            std.mem.swap(std.heap.ArenaAllocator, &self.arena_list, &self.arena_list_next);
+            self.snapshot.tasks = list.tasks;
+            self.tasks_revision = list.revision;
             list_rebuilt = true;
         }
 
@@ -916,7 +923,7 @@ fn setListCount(list: *vxfw.ListView, count: usize) void {
 
 const TaskSplit = struct {
     model: *Model,
-    tasks_models: std.ArrayList(TaskListItem),
+    tasks_models: []TaskListItem,
     task_list_view: vxfw.ListView,
     selected_task_view: TaskView,
 
@@ -928,7 +935,7 @@ const TaskSplit = struct {
             .task_list_view = .{ .children = .{
                 .builder = .{ .userdata = task_split, .buildFn = taskWidget },
             } },
-            .tasks_models = .empty,
+            .tasks_models = &.{},
             .selected_task_view = .{
                 .parent = task_split,
                 .task_runs_list_view = .{ .children = .{ .builder = .{
@@ -1018,7 +1025,7 @@ const TaskSplit = struct {
                     ctx.consumeEvent();
                     return;
                 } else if (key.matches(vaxis.Key.enter, .{})) {
-                    if (self.tasks_models.items.len > 0) {
+                    if (self.tasks_models.len > 0) {
                         try ctx.requestFocus(self.selected_task_view.widget());
                     }
                     ctx.consumeAndRedraw();
@@ -1076,17 +1083,11 @@ const TaskSplit = struct {
     }
 
     /// Update the task list
-    fn buildTaskList(self: *@This(), arena: std.mem.Allocator) !void {
-        const snapshot = self.model.getSnapshot();
-        const tasks_snap = snapshot.tasks;
-        self.tasks_models.items.len = 0;
-        self.tasks_models.capacity = 0;
-        try self.tasks_models.ensureTotalCapacity(arena, tasks_snap.len);
-        for (0..tasks_snap.len) |i| self.tasks_models.appendAssumeCapacity(.{
-            .task = &tasks_snap[i],
-            .model = self.model,
-        });
-        setListCount(&self.task_list_view, self.tasks_models.items.len);
+    fn buildTaskList(self: *@This(), arena: std.mem.Allocator, tasks: []const snap.TaskSnapshot) !void {
+        const items = try arena.alloc(TaskListItem, tasks.len);
+        for (items, tasks) |*item, *task| item.* = .{ .task = task, .model = self.model };
+        self.tasks_models = items;
+        setListCount(&self.task_list_view, items.len);
     }
 
     /// Update selected task.
@@ -1127,7 +1128,7 @@ const TaskSplit = struct {
     /// Build the widget for a task at the index
     fn taskWidget(ptr: *const anyopaque, idx: usize, _: usize) ?vxfw.Widget {
         const self: *const @This() = @ptrCast(@alignCast(ptr));
-        const tasks = self.tasks_models.items;
+        const tasks = self.tasks_models;
         if (idx >= tasks.len) return null;
         const item = &tasks[idx];
         return item.widget();
@@ -1137,7 +1138,7 @@ const TaskSplit = struct {
     fn selectedTask(self: *@This()) ?*const snap.TaskSnapshot {
         if (self.task_list_view.cursor >= self.task_list_view.item_count orelse 0)
             return null;
-        return self.tasks_models.items[self.task_list_view.cursor].task;
+        return self.tasks_models[self.task_list_view.cursor].task;
     }
 };
 

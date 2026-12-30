@@ -124,8 +124,8 @@ pub const TaskManager = struct {
 
     control_events: MutexQueue(ControlEvent),
 
-    /// Has any tasks been added, removed or modified
-    tasks_changed: std.atomic.Value(bool) = .init(true),
+    /// The current revision number of the task state.
+    tasks_revision: std.atomic.Value(u64) = .init(0),
 
     /// Run history cache warming is enabled
     prefetch_enabled: bool = false,
@@ -647,13 +647,14 @@ pub const TaskManager = struct {
         switch (s.*.status) {
             .running => {
                 s.*.forceStop(.user_interrupt);
+                self.markTasksChanged();
                 self.unregisterAll(s);
             },
             .waiting, .completed => {
                 s.*.status = .inactive;
                 self.unregisterAll(s);
                 _ = s.update(true);
-                self.tasks_changed.store(true, .seq_cst);
+                self.markTasksChanged();
             },
             else => {},
         }
@@ -921,7 +922,7 @@ pub const TaskManager = struct {
         var owned = true;
         defer if (owned) event.deinit(self.gpa);
         switch (event) {
-            .agent_changed => self.tasks_changed.store(true, .seq_cst),
+            .agent_changed => {},
             .job_started => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
                 const node = sched.remoteJobNode(e.dispatch_id) orelse return;
@@ -981,7 +982,9 @@ pub const TaskManager = struct {
             },
             .post_job_finished => |e| {
                 const sched = self.getScheduler(e.task_id) orelse return;
+                const was_finalizing = sched.isFinalizing();
                 sched.onRemotePostJobFinished(e.dispatch_id, e.success, e.workspace);
+                if (was_finalizing != sched.isFinalizing()) self.markTasksChanged();
                 self.gpa.free(e.task_id);
                 owned = false;
             },
@@ -1015,7 +1018,7 @@ pub const TaskManager = struct {
             if (!s.retrigger) return;
             s.forceStop(.retrigger);
         }
-        defer self.tasks_changed.store(true, .seq_cst);
+        defer self.markTasksChanged();
         try s.trigger();
     }
 
@@ -1038,7 +1041,7 @@ pub const TaskManager = struct {
             .running => {
                 const was_finalizing = s.*.isFinalizing();
                 if (s.*.update(false)) pending_events = true;
-                if (was_finalizing != s.*.isFinalizing()) self.tasks_changed.store(true, .seq_cst);
+                if (s.*.status != .running or was_finalizing != s.*.isFinalizing()) self.markTasksChanged();
                 if (s.*.status != .running) needs_followup = true;
             },
             .completed => {
@@ -1059,7 +1062,7 @@ pub const TaskManager = struct {
                         s.*.task_meta.status,
                     );
                 }
-                self.tasks_changed.store(true, .seq_cst);
+                self.markTasksChanged();
                 needs_followup = true;
             },
             .inactive => try self.to_unload.append(self.gpa, s.*.task),
@@ -1077,7 +1080,7 @@ pub const TaskManager = struct {
                         .interrupted,
                     );
                 }
-                self.tasks_changed.store(true, .seq_cst);
+                self.markTasksChanged();
                 needs_followup = true;
             },
             .waiting => {},
@@ -1097,6 +1100,7 @@ pub const TaskManager = struct {
         _ = self.loaded_tasks.swapRemove(t.id.fmt());
         if (self.schedulers.fetchRemove(t)) |kv| {
             var s = kv.value;
+            if (s.status != .inactive) self.markTasksChanged();
             self.unregisterAll(s);
             s.deinit(); // Free scheduler
         }
@@ -1175,7 +1179,7 @@ pub const TaskManager = struct {
             try self.registerTriggers(task_scheduler, task, diagnostics);
         } else try task_scheduler.trigger();
 
-        self.tasks_changed.store(true, .seq_cst);
+        self.markTasksChanged();
         self.signalWork();
     }
 
@@ -1225,6 +1229,8 @@ pub const TaskManager = struct {
         const real_path = try cwd.realPathFileAlloc(self.io, joined orelse file_path, self.gpa);
         defer self.gpa.free(real_path);
         const meta = self.datastore.findTaskMetaPath(real_path) orelse blk: {
+            const count = self.datastore.tasks.count();
+            defer if (self.datastore.tasks.count() != count) self.markTasksChanged();
             const added = try self.datastore.addTask(self.gpa, real_path, .{
                 .diagnostics = options.diagnostics,
                 .caller_cwd = options.caller_cwd,
@@ -1297,12 +1303,12 @@ pub const TaskManager = struct {
         try self.loaded_tasks.put(self.gpa, id, task);
 
         if (task.file_path) |path| {
+            defer self.markTasksChanged();
             try self.datastore.updateTaskMeta(self.gpa, id, .{
                 .id = id,
                 .name = task.name,
                 .file_path = path,
             });
-            self.tasks_changed.store(true, .seq_cst);
         }
         return task;
     }
@@ -1321,9 +1327,9 @@ pub const TaskManager = struct {
             self.unloadTask(task) catch {};
         }
 
+        defer self.markTasksChanged();
         try self.datastore.deleteTask(self.gpa, task_id);
         self.clearLastFinished(task_id);
-        self.tasks_changed.store(true, .seq_cst);
     }
 
     /// Get and allocate the task file path of the task with the given ID.
@@ -1353,9 +1359,9 @@ pub const TaskManager = struct {
             self.unloadTask(task) catch {};
         }
 
+        defer self.markTasksChanged();
         _ = try self.datastore.applyEditedTaskMeta(self.gpa, old_id, new_id, new_name);
         self.moveLastFinished(old_id, new_id);
-        self.tasks_changed.store(true, .seq_cst);
     }
 
     /// Move the last finished run summary of a task to a new task ID.
@@ -1409,9 +1415,13 @@ pub const TaskManager = struct {
         if (self.last_finished.fetchRemove(task_id)) |kv| self.gpa.free(kv.key);
     }
 
-    /// Check if any data has changed
-    pub fn tasksModified(self: *const TaskManager) bool {
-        return self.tasks_changed.load(.seq_cst);
+    fn markTasksChanged(self: *TaskManager) void {
+        _ = self.tasks_revision.fetchAdd(1, .release);
+    }
+
+    /// Compare for equality with a list from this manager.
+    pub fn tasksRevision(self: *const TaskManager) u64 {
+        return self.tasks_revision.load(.acquire);
     }
 
     /// Build the current state of the task based on ID
@@ -1529,14 +1539,13 @@ pub const TaskManager = struct {
         };
     }
 
-    /// Build a snapshot of the current state for the TUI
+    /// Copy the task list and its revision under one lock.
     pub fn buildTaskList(
         self: *TaskManager,
         arena: std.mem.Allocator,
-    ) ![]snap.TaskSnapshot {
+    ) !snap.TaskList {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        self.tasks_changed.store(false, .seq_cst);
 
         const tasks = blk: {
             var tasks = try arena.alloc(
@@ -1575,7 +1584,7 @@ pub const TaskManager = struct {
             break :blk tasks;
         };
 
-        return tasks;
+        return .{ .tasks = tasks, .revision = self.tasksRevision() };
     }
 
     pub fn getStatus(self: *TaskManager) error{Canceled}!snap.ManagerStatus {

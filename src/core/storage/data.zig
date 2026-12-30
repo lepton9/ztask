@@ -62,16 +62,17 @@ pub const TaskMetadata = struct {
     }
 
     fn update(self: *TaskMetadata, gpa: std.mem.Allocator, meta: TaskMetadata) !void {
+        const replacement = try meta.copy(gpa);
         self.deinit(gpa);
-        self.* = try .init(gpa, meta);
+        self.* = replacement;
     }
 
     pub fn copy(self: *const TaskMetadata, gpa: std.mem.Allocator) !@This() {
-        return .{
-            .id = try gpa.dupe(u8, self.id),
-            .file_path = try gpa.dupe(u8, self.file_path),
-            .name = try gpa.dupe(u8, self.name),
-        };
+        const id = try gpa.dupe(u8, self.id);
+        errdefer gpa.free(id);
+        const path = try gpa.dupe(u8, self.file_path);
+        errdefer gpa.free(path);
+        return .{ .id = id, .file_path = path, .name = try gpa.dupe(u8, self.name) };
     }
 
     pub fn idDerivedFromPath(self: *const TaskMetadata) bool {
@@ -1308,8 +1309,9 @@ pub const DataStore = struct {
         }
 
         if (!std.mem.eql(u8, new_name, meta.name)) {
+            const name = try gpa.dupe(u8, new_name);
             gpa.free(meta.name);
-            meta.name = try gpa.dupe(u8, new_name);
+            meta.name = name;
         }
 
         try self.writeTaskMeta(gpa, meta);
@@ -2250,4 +2252,20 @@ test "task_runs_unknown_task" {
     const unknown_dir = try std.fs.path.join(gpa, &.{ env.data_dir, "data", unknown_id });
     defer gpa.free(unknown_dir);
     try std.testing.expectError(error.FileNotFound, env.dir.statFile(io, unknown_dir, .{}));
+}
+
+test "failed metadata replacement preserves the previous snapshot source" {
+    const gpa = std.testing.allocator;
+    var meta = try TaskMetadata.init(gpa, .{ .id = "a", .name = "old", .file_path = "a.yml" });
+    defer meta.deinit(gpa);
+    for (0..3) |index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = index });
+        try std.testing.expectError(error.OutOfMemory, meta.update(failing.allocator(), .{
+            .id = "a",
+            .name = "new",
+            .file_path = "b.yml",
+        }));
+        try std.testing.expectEqualStrings("old", meta.name);
+        try std.testing.expectEqualStrings("a.yml", meta.file_path);
+    }
 }
