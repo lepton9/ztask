@@ -331,13 +331,13 @@ test "force_interrupt" {
 
     var it = task_manager.schedulers.valueIterator();
     while (it.next()) |s| try std.testing.expect(s.*.status == .interrupted);
-    if (events.tryNext()) |event| switch (event) {
-        .run_finished => |e| try std.testing.expect(e.status == .interrupted),
-        .info => |e| gpa.free(e.msg),
-        .err => |e| if (e.msg) |m| gpa.free(m),
-        .sync_progress => {},
-        .wake => {},
-    };
+    if (events.tryNext()) |event| {
+        defer event.deinit(gpa);
+        if (event == .run_finished) {
+            const e = event.run_finished;
+            try std.testing.expect(e.status == .interrupted);
+        }
+    }
 }
 
 test "complete_tasks" {
@@ -398,18 +398,16 @@ test "complete_tasks" {
     try std.testing.expect(task_manager.schedulers.count() == 0);
 
     try std.testing.expect(events.len() == 2);
-    while (events.tryNext()) |event| switch (event) {
-        .run_finished => |e| {
+    while (events.tryNext()) |event| {
+        defer event.deinit(gpa);
+        if (event == .run_finished) {
+            const e = event.run_finished;
             try std.testing.expect(e.status == .success);
             try std.testing.expect(
                 e.task_id == task1_id_value or e.task_id == task2_id_value,
             );
-        },
-        .info => |e| gpa.free(e.msg),
-        .err => |e| if (e.msg) |m| gpa.free(m),
-        .sync_progress => {},
-        .wake => {},
-    };
+        }
+    }
 }
 
 test "remote_job" {

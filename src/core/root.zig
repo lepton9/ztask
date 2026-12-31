@@ -21,6 +21,8 @@ const remote = @import("remote/remote_manager.zig");
 pub const DEFAULT_ADDR = remote.DEFAULT_ADDR;
 pub const DEFAULT_PORT = remote.DEFAULT_PORT;
 
+pub const SharedValue = @import("util/shared_value.zig").SharedValue;
+pub const SharedBytes = @import("util/shared_value.zig").SharedBytes;
 pub const Notify = @import("util/queue.zig").Notify;
 pub const date = @import("util/date.zig");
 

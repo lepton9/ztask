@@ -407,12 +407,12 @@ pub const Model = struct {
                 .{ r.task_id, @tagName(r.status) },
             ),
             .info => |e| {
-                try self.setInfo("Info: task {x} {s}", .{ e.task_id, e.msg });
+                try self.setInfo("Info: task {x} {s}", .{ e.task_id, e.msg.get() });
             },
             .err => |e| {
                 try self.setInfo("Error {s}: '{s}'", .{
                     @tagName(e.scope),
-                    e.msg orelse @errorName(e.err),
+                    if (e.msg) |msg| msg.get() else @errorName(e.err),
                 });
             },
             // TODO: display for the task
@@ -2350,7 +2350,7 @@ test "TUI receives loss even when no events could be queued" {
     try model.refresh();
     try std.testing.expect(model.info.text == null);
     try std.testing.expect(model.events.tryReceive() == null);
-    tm.event_hub.publish(.{ .info = .{ .task_id = 1, .msg = try tm.gpa.dupe(u8, "resumed") } });
+    tm.event_hub.publish(.{ .info = .{ .task_id = 1, .msg = try core.SharedBytes.init(tm.gpa, "resumed") } });
     try model.refresh();
     try std.testing.expectEqualStrings("Info: task 1 resumed", model.info.text.?);
 }

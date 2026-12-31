@@ -7,6 +7,7 @@ const parse = @import("task/parse.zig");
 const watcher_zig = @import("watcher/watcher.zig");
 const task_zig = @import("task/task.zig");
 const MutexQueue = @import("util/queue.zig").MutexQueue;
+const SharedBytes = @import("util/shared_value.zig").SharedBytes;
 const event_hub = @import("util/event_hub.zig");
 const Task = task_zig.Task;
 const localrunner = @import("runner/localrunner.zig");
@@ -142,12 +143,12 @@ pub const TaskManager = struct {
         },
         info: struct {
             task_id: u64,
-            msg: []u8,
+            msg: *SharedBytes,
         },
         err: struct {
             scope: ErrorScope,
             err: anyerror,
-            msg: ?[]const u8 = null,
+            msg: ?*SharedBytes = null,
         },
         /// Workspace transfer progress of a remote job dispatch.
         sync_progress: struct {
@@ -199,30 +200,22 @@ pub const TaskManager = struct {
             scheduler,
         };
 
-        pub fn clone(self: @This(), gpa: std.mem.Allocator) !@This() {
-            return switch (self) {
-                .run_finished => |e| .{ .run_finished = e },
-                .info => |e| .{ .info = .{
-                    .task_id = e.task_id,
-                    .msg = try gpa.dupe(u8, e.msg),
-                } },
-                .err => |e| .{ .err = .{
-                    .scope = e.scope,
-                    .err = e.err,
-                    .msg = if (e.msg) |msg| try gpa.dupe(u8, msg) else null,
-                } },
-                .sync_progress => |e| .{ .sync_progress = e },
-                .wake => .wake,
-            };
+        pub fn clone(self: @This(), _: std.mem.Allocator) std.mem.Allocator.Error!@This() {
+            switch (self) {
+                .info => |e| _ = e.msg.retain(),
+                .err => |e| if (e.msg) |msg| {
+                    _ = msg.retain();
+                },
+                .run_finished, .sync_progress, .wake => {},
+            }
+            return self;
         }
 
-        pub fn deinit(self: @This(), gpa: std.mem.Allocator) void {
+        pub fn deinit(self: @This(), _: std.mem.Allocator) void {
             switch (self) {
-                .run_finished => {},
-                .info => |e| gpa.free(e.msg),
-                .err => |e| if (e.msg) |msg| gpa.free(msg),
-                .sync_progress => {},
-                .wake => {},
+                .info => |e| e.msg.release(),
+                .err => |e| if (e.msg) |msg| msg.release(),
+                .run_finished, .sync_progress, .wake => {},
             }
         }
     };
@@ -410,8 +403,8 @@ pub const TaskManager = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) void {
-        const custom_msg = std.fmt.allocPrint(self.gpa, fmt, args) catch return;
-        log.err("{any}: error: {any} - '{s}'", .{ scope, err, custom_msg });
+        const custom_msg = SharedBytes.print(self.gpa, fmt, args) catch return;
+        log.err("{any}: error: {any} - '{s}'", .{ scope, err, custom_msg.get() });
         self.publishEvent(.{ .err = .{
             .scope = scope,
             .msg = custom_msg,
@@ -439,8 +432,8 @@ pub const TaskManager = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) void {
-        const msg = std.fmt.allocPrint(self.gpa, fmt, args) catch return;
-        log.info("task={d} {s}", .{ task_id, msg });
+        const msg = SharedBytes.print(self.gpa, fmt, args) catch return;
+        log.info("task={d} {s}", .{ task_id, msg.get() });
         self.publishEvent(.{
             .info = .{ .task_id = task_id, .msg = msg },
         });

@@ -473,7 +473,7 @@ fn handleRunEvent(
             const sel = submission.find(selected, e.task_id) orelse return;
             try out.print(
                 "{s:<12} task={s} {s}\n",
-                .{ "info", sel.id.fmt(), e.msg },
+                .{ "info", sel.id.fmt(), e.msg.get() },
             );
         },
         .err => |e| {
@@ -481,7 +481,7 @@ fn handleRunEvent(
             try out.print("{s:<12} scope={s} ({s})\n", .{
                 "error",
                 @tagName(e.scope),
-                e.msg orelse @errorName(e.err),
+                if (e.msg) |msg| msg.get() else @errorName(e.err),
             });
         },
         .sync_progress => |e| {
