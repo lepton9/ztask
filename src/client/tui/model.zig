@@ -123,7 +123,10 @@ pub const Model = struct {
         errdefer gpa.destroy(split);
         var list_arena = std.heap.ArenaAllocator.init(gpa);
         errdefer list_arena.deinit();
-        const initial = try manager.subscribeWithSnapshot(list_arena.allocator(), .{});
+        const initial = try manager.subscribeWithSnapshot(
+            list_arena.allocator(),
+            .{ .coalesce = true },
+        );
         errdefer initial.deinit();
         try split.buildTaskList(list_arena.allocator(), initial.snapshot.tasks);
         model.* = .{

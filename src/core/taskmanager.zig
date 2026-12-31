@@ -175,6 +175,31 @@ pub const TaskManager = struct {
 
         pub const Kind = std.meta.Tag(Event);
 
+        pub const CoalesceKey = struct {
+            task_id: u64,
+            dispatch_id: u64,
+            direction: task_zig.SyncDirection,
+            leg: remotemanager.LegKind,
+        };
+
+        /// Lifecycle events keep their place and start a fresh replacement window.
+        pub fn coalesceAction(self: *const Event) event_hub.CoalesceAction(CoalesceKey) {
+            const progress = switch (self.*) {
+                .sync_progress => |e| e,
+                .run_finished, .wake, .info, .err => return .none,
+            };
+            const key: CoalesceKey = .{
+                .task_id = progress.task_id,
+                .dispatch_id = progress.dispatch_id,
+                .direction = progress.direction,
+                .leg = progress.leg,
+            };
+            return switch (progress.phase) {
+                .progress => .{ .replace = key },
+                .started, .finished, .failed => .{ .invalidate = key },
+            };
+        }
+
         /// Match any selected kind and, when specified, only the given task.
         /// An empty kind set accepts nothing.
         pub const Filter = struct {
@@ -1619,3 +1644,85 @@ pub const TaskManager = struct {
         };
     }
 };
+
+fn testProgress(dispatch: u64, phase: remotemanager.SyncPhase) TaskManager.Event {
+    return .{ .sync_progress = .{
+        .task_id = 1,
+        .dispatch_id = dispatch,
+        .direction = .push,
+        .mode = .persistent,
+        .leg = .workspace,
+        .phase = phase,
+        .files_done = 0,
+        .bytes_done = 0,
+        .duration_ms = 0,
+    } };
+}
+
+test "coalescing is per subscriber and preserves sequence across unrelated events and transfers" {
+    const gpa = std.testing.allocator;
+    var hub = TaskManager.EventHub.init(std.testing.io, gpa);
+    defer hub.deinit();
+    const latest = try hub.subscribeWithOptions(.{ .coalesce = true });
+    defer latest.deinit();
+    const all = try hub.subscribe();
+    defer all.deinit();
+    const original = testProgress(1, .progress);
+    hub.publish(original);
+    hub.publish(.wake);
+    hub.publish(testProgress(2, .progress));
+    var other = original;
+    other.sync_progress.task_id = 2;
+    hub.publish(other);
+    other = original;
+    other.sync_progress.leg = .artifacts;
+    hub.publish(other);
+    other = original;
+    other.sync_progress.direction = .pull;
+    hub.publish(other);
+    var updated = original;
+    updated.sync_progress.files_done = 12;
+    hub.publish(updated);
+
+    for (1..8) |seq| {
+        const every = all.tryReceive().?.delivery;
+        defer every.event.deinit(gpa);
+        try std.testing.expectEqual(seq, every.sequence);
+        if (seq == 1) continue;
+        const item = latest.tryReceive().?.delivery;
+        defer item.event.deinit(gpa);
+        try std.testing.expectEqual(seq, item.sequence);
+        if (seq == 7) try std.testing.expectEqual(12, item.event.sync_progress.files_done);
+    }
+    try std.testing.expectEqual(0, all.stats().coalesced);
+    try std.testing.expectEqual(1, latest.stats().coalesced);
+    try std.testing.expectEqual(0, latest.lossCount());
+    try std.testing.expectEqual(14, hub.stats().delivered);
+    try std.testing.expectEqual(1, hub.stats().coalesced);
+}
+
+test "transfer boundaries preserve pending progress and isolate reused keys" {
+    const gpa = std.testing.allocator;
+    var hub = TaskManager.EventHub.init(std.testing.io, gpa);
+    defer hub.deinit();
+    const sub = try hub.subscribeWithOptions(.{ .coalesce = true });
+    defer sub.deinit();
+    for ([_]remotemanager.SyncPhase{ .started, .finished, .failed }) |boundary| {
+        const base = hub.currentSequence();
+        hub.publish(testProgress(1, .progress));
+        hub.publish(testProgress(1, boundary));
+        hub.publish(testProgress(1, .progress));
+        const first = sub.tryReceive().?.delivery;
+        defer first.event.deinit(gpa);
+        try std.testing.expectEqual(base + 1, first.sequence);
+        hub.publish(testProgress(1, .progress));
+        const marker = sub.tryReceive().?.delivery;
+        defer marker.event.deinit(gpa);
+        try std.testing.expectEqual(boundary, marker.event.sync_progress.phase);
+        const last = sub.tryReceive().?.delivery;
+        defer last.event.deinit(gpa);
+        try std.testing.expectEqual(base + 4, last.sequence);
+        try std.testing.expect(sub.tryReceive() == null);
+    }
+    try std.testing.expectEqual(3, hub.stats().coalesced);
+}

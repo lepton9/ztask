@@ -2,15 +2,35 @@ const std = @import("std");
 const queue = @import("queue.zig");
 const Notify = queue.Notify;
 
+pub fn CoalesceAction(comptime Key: type) type {
+    return union(enum) {
+        none,
+        /// Supersedes the pending item for its key.
+        replace: Key,
+        /// Forgets pending item without removing it from the queue.
+        invalidate: Key,
+    };
+}
+
 /// `T` must provide functions:
 /// - `clone(Allocator) Allocator.Error!T`
 /// - `deinit(Allocator) void`
 ///
 /// Optionally declare a self-contained `T.Filter` that has
 /// a function `matches(*const Filter, *const T) bool`.
+///
+/// To support coalescing, declare a self-contained, auto-hashable CoalesceKey
+/// and a pure `coalesceAction(*const T) CoalesceAction(CoalesceKey)`.
 pub fn EventHub(comptime T: type) type {
     return struct {
         const Hub = @This();
+        const supports_coalescing = @hasDecl(T, "CoalesceKey") and @hasDecl(T, "coalesceAction");
+        const Key = if (supports_coalescing) T.CoalesceKey else void;
+        const Action = CoalesceAction(Key);
+        const Candidates = if (supports_coalescing)
+            std.array_hash_map.Custom(Key, *Delivery, std.array_hash_map.AutoContext(Key), false)
+        else
+            void;
         const Filter = if (@hasDecl(T, "Filter")) T.Filter else struct {};
 
         io: std.Io,
@@ -33,7 +53,7 @@ pub fn EventHub(comptime T: type) type {
         /// Wakes all threads waiting for a change in completed.
         callback_done: std.Io.Condition = .init,
 
-        /// Hub-local publication order. Filtered publications leave gaps.
+        /// Hub-local publication order. Filtering and coalescing can leave gaps.
         pub const Sequence = u64;
         pub const Delivery = struct {
             sequence: Sequence,
@@ -53,6 +73,8 @@ pub fn EventHub(comptime T: type) type {
             published: Sequence = 0,
             /// Successful enqueues across subscriptions, including replacements.
             delivered: u64 = 0,
+            /// Subset of delivered that superseded a pending item without loss.
+            coalesced: u64 = 0,
             /// Intentional skips, counted once per rejecting subscription.
             filtered: u64 = 0,
             dropped_oldest: u64 = 0,
@@ -82,6 +104,8 @@ pub fn EventHub(comptime T: type) type {
 
         pub const SubscriberStats = struct {
             queue: queue.QueueStats,
+            /// Included in queue.enqueued, excluded from loss_count.
+            coalesced: u64 = 0,
             dropped: u64 = 0,
             allocation_failures: u64 = 0,
             /// Includes the event that caused an overflow disconnect.
@@ -107,6 +131,10 @@ pub fn EventHub(comptime T: type) type {
             /// Copied at subscription time. Rejected events never enter the
             /// queue, notify readers or count as loss.
             filter: Filter = .{},
+            /// Move a replacement to the tail with its new publication sequence.
+            /// Other items, including boundaries, still follow the overflow policy.
+            /// Ignored for event types without coalescing support.
+            coalesce: bool = false,
         };
 
         /// The caller owns the handle. The hub borrows it until close.
@@ -124,6 +152,10 @@ pub fn EventHub(comptime T: type) type {
             overflow: OverflowPolicy,
             /// Immutable after registration.
             filter: Filter,
+            coalesce: bool,
+            /// Guarded by mutex. Values point into live, stable queue nodes.
+            candidates: Candidates = if (supports_coalescing) .empty else {},
+            coalesced: u64 = 0,
 
             /// Callback and borrowed context for future notifications.
             notify: ?Notify = null,
@@ -163,6 +195,7 @@ pub fn EventHub(comptime T: type) type {
                 self.close();
                 std.debug.assert(self.hub.load(.acquire) == null);
                 // A closed queue cannot wait or hit a cancellation point.
+                if (supports_coalescing) self.candidates.deinit(self.gpa);
                 while (self.backlog.pop()) |item| item.event.deinit(self.gpa);
                 self.backlog.deinit(self.gpa);
                 self.gpa.destroy(self);
@@ -176,6 +209,7 @@ pub fn EventHub(comptime T: type) type {
             }
 
             fn popDelivery(self: *Subscriber) ?Delivery {
+                if (supports_coalescing and self.coalesce) self.forgetFront();
                 const item = self.backlog.pop() orelse return null;
                 self.delivery.prefer_event = false;
                 return item;
@@ -210,6 +244,7 @@ pub fn EventHub(comptime T: type) type {
                 defer self.mutex.unlock(self.io);
                 return .{
                     .queue = self.backlog.stats(),
+                    .coalesced = self.coalesced,
                     .dropped = self.delivery.dropped,
                     .allocation_failures = self.delivery.allocation_failures,
                     .loss_count = self.delivery.lossCount(),
@@ -316,6 +351,14 @@ pub fn EventHub(comptime T: type) type {
                 self.schedule(hub);
             }
 
+            fn forgetFront(self: *Subscriber) void {
+                const front = self.backlog.front() orelse return;
+                const action = front.event.coalesceAction();
+                if (action != .replace) return;
+                const index = self.candidates.getIndex(action.replace) orelse return;
+                if (self.candidates.values()[index] == front) self.candidates.swapRemoveAt(index);
+            }
+
             const Outcome = enum { retained, transferred, disconnect };
 
             /// Called under the hub mutex. Only the last subscriber may take
@@ -326,13 +369,35 @@ pub fn EventHub(comptime T: type) type {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
 
-                if (self.overflow != .drop_oldest and self.backlog.isFull()) {
+                const action: Action = if (supports_coalescing and self.coalesce)
+                    event.coalesceAction()
+                else
+                    .none;
+
+                if (supports_coalescing and action == .invalidate)
+                    _ = self.candidates.swapRemove(action.invalidate);
+                const slot = if (supports_coalescing and action == .replace)
+                    self.candidates.get(action.replace)
+                else
+                    null;
+
+                if (slot == null and self.overflow != .drop_oldest and self.backlog.isFull()) {
                     if (self.overflow == .disconnect) return .disconnect;
                     hub.totals.dropped_newest += 1;
                     self.delivery.dropped += 1;
                     self.cond.broadcast(self.io);
                     self.schedule(hub);
                     return .retained;
+                }
+
+                // If every slot is indexed, evicting the oldest frees an entry.
+                if (supports_coalescing and action == .replace and slot == null and
+                    (self.candidates.count() < self.backlog.len() or !self.backlog.isFull()))
+                {
+                    self.candidates.ensureUnusedCapacity(self.gpa, 1) catch {
+                        self.allocationFailed(hub);
+                        return .retained;
+                    };
                 }
 
                 const copy = if (last) event else event.clone(self.gpa) catch |err| switch (err) {
@@ -342,16 +407,27 @@ pub fn EventHub(comptime T: type) type {
                     },
                 };
                 const item: Delivery = .{ .sequence = hub.totals.published, .event = copy };
-                discarded = self.backlog.append(self.gpa, item, .replace_oldest) catch |err| switch (err) {
-                    error.Full => unreachable, // Capacity is positive.
-                    error.OutOfMemory => {
-                        if (!last) discarded = item;
-                        self.allocationFailed(hub);
-                        return .retained;
-                    },
-                };
+                if (slot) |existing| {
+                    discarded = self.backlog.replaceAndMoveToBack(existing, item);
+                    self.coalesced += 1;
+                    hub.totals.coalesced += 1;
+                } else {
+                    // A full queue reuses the front node and cannot fail.
+                    if (supports_coalescing and self.coalesce and self.backlog.isFull())
+                        self.forgetFront();
+                    discarded = self.backlog.append(self.gpa, item, .replace_oldest) catch |err| switch (err) {
+                        error.Full => unreachable,
+                        error.OutOfMemory => {
+                            if (!last) discarded = item;
+                            self.allocationFailed(hub);
+                            return .retained;
+                        },
+                    };
+                    if (supports_coalescing and action == .replace)
+                        self.candidates.putAssumeCapacityNoClobber(action.replace, self.backlog.back().?);
+                }
                 hub.totals.delivered += 1;
-                if (discarded != null) {
+                if (slot == null and discarded != null) {
                     hub.totals.dropped_oldest += 1;
                     self.delivery.dropped += 1;
                     self.cond.broadcast(self.io);
@@ -414,6 +490,7 @@ pub fn EventHub(comptime T: type) type {
                 .backlog = .init(options.capacity),
                 .overflow = options.overflow,
                 .filter = options.filter,
+                .coalesce = supports_coalescing and options.coalesce,
             };
             try self.subscribers.append(self.gpa, subscriber);
             self.totals.peak_subscribers = @max(self.totals.peak_subscribers, self.subscribers.items.len);
@@ -451,11 +528,22 @@ pub fn EventHub(comptime T: type) type {
             var i: usize = 0;
             while (i < self.subscribers.items.len) {
                 const sub = self.subscribers.items[i];
+
                 if (@hasDecl(T, "Filter") and !sub.filter.matches(&event)) {
+                    // A filtered boundary still separates two lifecycles.
+                    if (supports_coalescing and sub.coalesce) {
+                        const action = event.coalesceAction();
+                        if (action == .invalidate) {
+                            sub.mutex.lockUncancelable(self.io);
+                            _ = sub.candidates.swapRemove(action.invalidate);
+                            sub.mutex.unlock(self.io);
+                        }
+                    }
                     self.totals.filtered += 1;
                     i += 1;
                     continue;
                 }
+
                 switch (sub.deliver(self, event, i + 1 == self.subscribers.items.len)) {
                     .retained => i += 1,
                     .transferred => {
@@ -923,4 +1011,57 @@ test "registration and filtering preserve global publication order without repor
     try std.testing.expectEqual(4, item.sequence);
     try std.testing.expectEqualStrings("shared", item.event.data);
     try std.testing.expectEqual(0, filtered.lossCount());
+}
+
+const ReplaceableEvent = struct {
+    data: []u8,
+    boundary: bool = false,
+
+    pub const CoalesceKey = u8;
+    pub const Filter = struct {
+        skip_boundaries: bool = false,
+
+        pub fn matches(self: *const Filter, event: *const ReplaceableEvent) bool {
+            return !self.skip_boundaries or !event.boundary;
+        }
+    };
+
+    pub fn coalesceAction(self: *const ReplaceableEvent) CoalesceAction(CoalesceKey) {
+        return if (self.boundary) .{ .invalidate = 1 } else .{ .replace = 1 };
+    }
+
+    pub fn clone(self: ReplaceableEvent, gpa: std.mem.Allocator) !ReplaceableEvent {
+        return .{ .data = try gpa.dupe(u8, self.data), .boundary = self.boundary };
+    }
+
+    pub fn deinit(self: ReplaceableEvent, gpa: std.mem.Allocator) void {
+        gpa.free(self.data);
+    }
+};
+
+test "filtered and rejected boundaries invalidate without deleting the pending event" {
+    const gpa = std.testing.allocator;
+    var hub = EventHub(ReplaceableEvent).init(std.testing.io, gpa);
+    defer hub.deinit();
+    const filtered = try hub.subscribeWithOptions(.{ .coalesce = true, .filter = .{ .skip_boundaries = true } });
+    defer filtered.deinit();
+    const full = try hub.subscribeWithOptions(.{ .capacity = 1, .coalesce = true, .overflow = .drop_newest });
+    defer full.deinit();
+    hub.publish(.{ .data = try gpa.dupe(u8, "before") });
+    hub.publish(.{ .data = try gpa.dupe(u8, "boundary"), .boundary = true });
+    hub.publish(.{ .data = try gpa.dupe(u8, "after") });
+    hub.publish(.{ .data = try gpa.dupe(u8, "latest") });
+    try std.testing.expectEqual(1, hub.stats().filtered);
+    try std.testing.expectEqual(1, filtered.stats().coalesced);
+    try std.testing.expectEqual(0, filtered.lossCount());
+    for ([_][]const u8{ "before", "latest" }) |expected| {
+        const ev = filtered.tryNext().?;
+        defer ev.deinit(gpa);
+        try std.testing.expectEqualStrings(expected, ev.data);
+    }
+    try std.testing.expectEqual(3, full.lossCount());
+    try std.testing.expectEqual(0, full.stats().coalesced);
+    const kept = full.tryNext().?;
+    defer kept.deinit(gpa);
+    try std.testing.expectEqualStrings("before", kept.data);
 }

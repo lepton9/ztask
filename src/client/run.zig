@@ -273,7 +273,12 @@ pub fn runTask(ctx: RunCtx, options: RunOptions) !void {
             .data_dir = ctx.data_dir,
         });
     defer task_manager.deinit();
-    const events = try task_manager.subscribeEvents();
+
+    var filter: TaskManager.Event.Filter = .{};
+    if (!options.verbose) filter.kinds.remove(.sync_progress);
+    const events = try task_manager.subscribeEventsWithOptions(.{
+        .filter = filter,
+    });
     defer events.deinit();
 
     // Resolve all the selected tasks

@@ -81,7 +81,11 @@ pub fn Queue(comptime T: type) type {
 
         /// Return the parent queue node of the link node.
         fn getNode(link: *std.DoublyLinkedList.Node) *QueueNode {
-            return @fieldParentPtr("link", link);
+            return @alignCast(@fieldParentPtr("link", link));
+        }
+
+        inline fn nodeFromValue(value: *T) *QueueNode {
+            return @alignCast(@fieldParentPtr("value", value));
         }
 
         /// Remove an element from the queue.
@@ -93,7 +97,7 @@ pub fn Queue(comptime T: type) type {
 
         /// Remove an element from the queue by the value ptr.
         pub fn removeValue(self: *@This(), value: *T) void {
-            const node: *QueueNode = @fieldParentPtr("value", value);
+            const node = nodeFromValue(value);
             self.list.remove(&node.link);
             self.free.append(&node.link);
             self.count -= 1;
@@ -300,6 +304,28 @@ pub fn BoundedQueue(comptime T: type) type {
         fn recordAppend(self: *@This()) void {
             self.enqueued += 1;
             self.peak_depth = @max(self.peak_depth, self.len());
+        }
+
+        pub fn front(self: *@This()) ?*T {
+            return &Queue(T).getNode(self.items.list.first orelse return null).value;
+        }
+
+        pub fn back(self: *@This()) ?*T {
+            return &Queue(T).getNode(self.items.list.last orelse return null).value;
+        }
+
+        /// Replace a live item of this queue, preserving its address and depth.
+        /// The caller owns the displaced item.
+        pub fn replaceAndMoveToBack(self: *@This(), slot: *T, item: T) T {
+            const old = slot.*;
+            const node = Queue(T).nodeFromValue(slot);
+            if (self.items.list.last != &node.link) {
+                self.items.list.remove(&node.link);
+                self.items.list.append(&node.link);
+            }
+            slot.* = item;
+            self.recordAppend();
+            return old;
         }
 
         /// The caller owns any displaced item. Replacement reuses its node.
@@ -653,4 +679,18 @@ test "zero limit rejects replacement and preallocation does not cap growth" {
     try q.append(gpa, 2);
     try std.testing.expectEqual(2, q.len());
     try std.testing.expect(!q.isFull());
+}
+
+test "replace and move a queued item without changing its address or depth" {
+    const gpa = std.testing.allocator;
+    var q = BoundedQueue(u32).init(3);
+    defer q.deinit(gpa);
+    for (1..4) |n| _ = try q.append(gpa, @intCast(n), .reject);
+    const first = q.front().?;
+    try std.testing.expectEqual(1, q.replaceAndMoveToBack(first, 4));
+    try std.testing.expect(q.back() == first);
+    try std.testing.expectEqual(4, q.replaceAndMoveToBack(first, 5));
+    try std.testing.expectEqual(QueueStats{ .depth = 3, .peak_depth = 3, .enqueued = 5, .consumed = 0 }, q.stats());
+    for ([_]u32{ 2, 3, 5 }) |n| try std.testing.expectEqual(n, q.pop().?);
+    try std.testing.expect(q.front() == null and q.back() == null);
 }
